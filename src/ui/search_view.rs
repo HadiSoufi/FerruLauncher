@@ -1,0 +1,364 @@
+//! The search capsule, and below it a separate rounded panel holding the pinned
+//! tiles (while the query is empty) or the results list.
+
+use super::{Action, FileSearchStatus, LauncherApp, ResultItem, theme, theme::glyph};
+use crate::{config::LaunchTarget, ranking::ResultKind};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect,
+    Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, text::LayoutJob, vec2,
+};
+use std::sync::Arc;
+
+const CAPSULE_HEIGHT: f32 = 52.0;
+/// Radius of the capsule's ends, and of the panel's and settings page's corners.
+pub const SHAPE_RADIUS: f32 = CAPSULE_HEIGHT / 2.0;
+/// Space between the capsule and the panel.
+const GAP: f32 = 8.0;
+const PANEL_PADDING: f32 = 8.0;
+/// Rows and tiles inside the panel: concentric with its corners.
+const INNER_RADIUS: u8 = (SHAPE_RADIUS - PANEL_PADDING) as u8;
+const ROW_HEIGHT: f32 = 50.0;
+const ROW_ICON: f32 = 30.0;
+const TILE_SIZE: egui::Vec2 = egui::Vec2::new(86.0, 88.0);
+const TILE_ICON: f32 = 38.0;
+const TILE_GAP: f32 = 6.0;
+
+/// At least the height of the search view with `max_results` results, in points
+/// (each row with its spacing, plus the status line under the list, are rounded up).
+pub fn tallest_height(max_results: usize) -> f32 {
+    const ROW_WITH_SPACING_AT_MOST: f32 = ROW_HEIGHT + 8.0;
+    const STATUS_LINE_AT_MOST: f32 = 40.0;
+    CAPSULE_HEIGHT + GAP + 2.0 * PANEL_PADDING + max_results as f32 * ROW_WITH_SPACING_AT_MOST + STATUS_LINE_AT_MOST
+}
+
+/// Draws the search view and returns the height it needs, in points.
+pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f32 {
+    let area = ui.max_rect();
+    handle_keys(app, &ui.ctx().clone(), actions);
+    let capsule_rect = Rect::from_min_size(area.min, vec2(area.width(), CAPSULE_HEIGHT));
+    capsule(app, ui, capsule_rect, actions);
+
+    let query_empty = app.query.trim().is_empty();
+    if query_empty && app.config.pinned.is_empty() {
+        return CAPSULE_HEIGHT;
+    }
+
+    // The panel's size is known only after its contents are laid out, so its
+    // background goes into a slot reserved beneath them.
+    let background = ui.painter().add(egui::Shape::Noop);
+    let panel_top = capsule_rect.bottom() + GAP;
+    let content_area = Rect::from_min_size(
+        pos2(area.left() + PANEL_PADDING, panel_top + PANEL_PADDING),
+        vec2(area.width() - 2.0 * PANEL_PADDING, f32::from(u16::MAX)),
+    );
+    let mut panel = ui.new_child(UiBuilder::new().max_rect(content_area).layout(Layout::top_down(Align::Min)));
+    if query_empty {
+        pinned_tiles(app, &mut panel, actions);
+    } else {
+        results_list(app, &mut panel, actions);
+        status_line(app, &mut panel);
+    }
+    let panel_rect = Rect::from_min_max(pos2(area.left(), panel_top), pos2(area.right(), panel.min_rect().bottom() + PANEL_PADDING));
+    let shape = app.glass_shape(panel_rect, SHAPE_RADIUS, app.palette.hairline);
+    ui.painter().set(background, shape);
+    panel_rect.bottom() - area.top()
+}
+
+fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let query_empty = app.query.trim().is_empty();
+    let item_count = if query_empty { app.config.pinned.len() } else { app.results.len() };
+    let (next, previous, open, reveal, admin, pin, settings, escape) = ctx.input_mut(|i| {
+        let next = i.consume_key(Modifiers::NONE, Key::ArrowDown)
+            || i.consume_key(Modifiers::NONE, Key::Tab)
+            || (query_empty && i.consume_key(Modifiers::NONE, Key::ArrowRight));
+        let previous = i.consume_key(Modifiers::NONE, Key::ArrowUp)
+            || i.consume_key(Modifiers::SHIFT, Key::Tab)
+            || (query_empty && i.consume_key(Modifiers::NONE, Key::ArrowLeft));
+        let admin = i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Enter);
+        let reveal = i.consume_key(Modifiers::CTRL, Key::Enter);
+        let open = i.consume_key(Modifiers::NONE, Key::Enter);
+        let pin = i.consume_key(Modifiers::CTRL, Key::P);
+        let settings = i.consume_key(Modifiers::CTRL, Key::Comma);
+        let escape = i.consume_key(Modifiers::NONE, Key::Escape);
+        (next, previous, open, reveal, admin, pin, settings, escape)
+    });
+
+    if item_count > 0 {
+        if next {
+            app.selected = (app.selected + 1) % item_count;
+        }
+        if previous {
+            app.selected = (app.selected + item_count - 1) % item_count;
+        }
+    }
+    let selected: Option<(String, LaunchTarget)> = if query_empty {
+        app.config.pinned.get(app.selected).map(|p| (p.name.clone(), p.target.clone()))
+    } else {
+        app.results.get(app.selected).map(|r| (r.title.clone(), r.target.clone()))
+    };
+    if let Some((name, target)) = selected {
+        if admin {
+            actions.push(Action::LaunchAsAdmin(target));
+        } else if reveal {
+            actions.push(Action::Reveal(target));
+        } else if open {
+            actions.push(Action::Launch(target));
+        } else if pin {
+            actions.push(Action::TogglePin { name, target });
+        }
+    }
+    if settings {
+        actions.push(Action::OpenSettings);
+    }
+    if escape {
+        if query_empty {
+            actions.push(Action::Hide);
+        } else {
+            app.query.clear();
+        }
+    }
+}
+
+/// One line of text, cut with "…" to fit `max_width`.
+pub fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    ui.painter().layout_job(job)
+}
+
+fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
+    let p = app.palette;
+    let query_id = Id::unique("query");
+    let focused = ui.memory(|m| m.has_focus(query_id));
+    let edge = if focused { p.accent.gamma_multiply(0.6) } else { p.hairline };
+    let shape = app.glass_shape(rect, SHAPE_RADIUS, edge);
+    ui.painter().add(shape);
+    ui.painter().text(
+        pos2(rect.left() + 24.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        glyph::SEARCH,
+        theme::icon(17.0),
+        p.text_muted,
+    );
+
+    let gear_rect = Rect::from_center_size(pos2(rect.right() - 27.0, rect.center().y), vec2(36.0, 36.0));
+    let gear = ui.interact(gear_rect, Id::unique("settings-button"), Sense::click()).on_hover_text("Settings (Ctrl+,)");
+    if gear.hovered() {
+        ui.painter().circle_filled(gear_rect.center(), 18.0, p.surface_hover);
+    }
+    ui.painter().text(gear_rect.center(), Align2::CENTER_CENTER, glyph::SETTINGS, theme::icon(16.0), p.text_muted);
+    if gear.clicked() {
+        actions.push(Action::OpenSettings);
+    }
+
+    let text_rect = Rect::from_min_max(pos2(rect.left() + 46.0, rect.top()), pos2(gear_rect.left() - 6.0, rect.bottom()));
+    let edit = TextEdit::singleline(&mut app.query)
+        .id(query_id)
+        .frame(egui::Frame::NONE)
+        .font(theme::text(19.0))
+        .text_color(p.text)
+        .hint_text(egui::RichText::new("Search apps and files").color(p.text_faint).font(theme::text(19.0)))
+        .align(Align2::LEFT_CENTER)
+        .desired_width(text_rect.width());
+    let response = ui.put(text_rect, edit);
+    if app.focus_query_next_frame {
+        response.request_focus();
+        app.focus_query_next_frame = false;
+    }
+}
+
+fn draw_icon(app: &mut LauncherApp, ui: &Ui, target: &LaunchTarget, kind: ResultKind, rect: Rect) {
+    match app.icons.get(target) {
+        Some(texture) => {
+            ui.painter().image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            let fallback = match kind {
+                ResultKind::App => glyph::APP,
+                ResultKind::File => glyph::DOCUMENT,
+                ResultKind::Folder => glyph::FOLDER,
+            };
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, fallback, theme::icon(rect.height() * 0.7), app.palette.text_muted);
+        }
+    }
+}
+
+fn menu_entry(ui: &mut Ui, icon: &str, label: &str) -> bool {
+    let mut job = LayoutJob::default();
+    let color = ui.visuals().text_color();
+    job.append(icon, 0.0, egui::TextFormat::simple(theme::icon(13.0), color));
+    job.append(label, 10.0, egui::TextFormat::simple(theme::text(14.0), color));
+    // A frameless button never paints a background; this one paints it only when hovered
+    // or pressed.
+    let entry = egui::Button::new(job).frame(true).frame_when_inactive(false).min_size(vec2(200.0, 26.0));
+    ui.add(entry).clicked()
+}
+
+fn result_menu(ui: &mut Ui, item: &ResultItem, pinned: bool, actions: &mut Vec<Action>) {
+    if menu_entry(ui, glyph::OPEN, "Open") {
+        actions.push(Action::Launch(item.target.clone()));
+    }
+    if menu_entry(ui, glyph::ADMIN, "Run as administrator") {
+        actions.push(Action::LaunchAsAdmin(item.target.clone()));
+    }
+    if item.target.file_path().is_some() {
+        if menu_entry(ui, glyph::FOLDER, "Show in folder") {
+            actions.push(Action::Reveal(item.target.clone()));
+        }
+        if menu_entry(ui, glyph::COPY, "Copy path") {
+            actions.push(Action::CopyPath(item.target.clone()));
+        }
+    }
+    ui.separator();
+    let (icon, label) = if pinned { (glyph::UNPIN, "Unpin") } else { (glyph::PIN, "Pin") };
+    if menu_entry(ui, icon, label) {
+        actions.push(Action::TogglePin { name: item.title.clone(), target: item.target.clone() });
+    }
+}
+
+fn results_list(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let p = app.palette;
+    let results = app.results.clone();
+    for (index, item) in results.iter().enumerate() {
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+        let selected = index == app.selected;
+        if response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+            app.selected = index;
+        }
+        if selected {
+            ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.selection);
+            let bar = Rect::from_center_size(pos2(rect.left() + 3.0, rect.center().y), vec2(3.0, 18.0));
+            ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+        }
+
+        let icon_rect = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(ROW_ICON, ROW_ICON));
+        draw_icon(app, ui, &item.target, item.kind, icon_rect);
+
+        let pinned = app.config.is_pinned(&item.target);
+        let steam_game = matches!(item.target, LaunchTarget::SteamGame { .. });
+        let badge = match item.kind {
+            ResultKind::App if steam_game && pinned => "Pinned Steam game",
+            ResultKind::App if steam_game => "Steam game",
+            ResultKind::App if pinned => "Pinned app",
+            ResultKind::App => "App",
+            ResultKind::File if pinned => "Pinned file",
+            ResultKind::File => "File",
+            ResultKind::Folder if pinned => "Pinned folder",
+            ResultKind::Folder => "Folder",
+        };
+        let badge_galley = ui.painter().layout_no_wrap(badge.to_owned(), theme::text(12.0), p.text_faint);
+        let badge_pos = pos2(rect.right() - 14.0 - badge_galley.size().x, rect.center().y - badge_galley.size().y / 2.0);
+        ui.painter().galley(badge_pos, badge_galley.clone(), p.text_faint);
+
+        let text_left = icon_rect.right() + 14.0;
+        let text_width = (badge_pos.x - 16.0 - text_left).max(40.0);
+        let title = elided(ui, &item.title, theme::semibold(15.0), p.text, text_width);
+        let has_subtitle = item.kind != ResultKind::App;
+        let title_y = if has_subtitle { rect.top() + 7.0 } else { rect.center().y - title.size().y / 2.0 };
+        ui.painter().galley(pos2(text_left, title_y), title, p.text);
+        if has_subtitle {
+            let subtitle = elided(ui, &item.subtitle, theme::text(12.0), p.text_muted, text_width);
+            ui.painter().galley(pos2(text_left, rect.top() + 28.0), subtitle, p.text_muted);
+        }
+
+        if response.clicked() {
+            actions.push(Action::Launch(item.target.clone()));
+        }
+        response.context_menu(|ui| result_menu(ui, item, pinned, actions));
+    }
+}
+
+/// A line under the results when there is something to say: files unavailable, still
+/// searching, or no matches.
+fn status_line(app: &LauncherApp, ui: &mut Ui) {
+    let p = app.palette;
+    let (icon, text, color) = match &app.file_status {
+        FileSearchStatus::Unavailable(reason) => (Some(glyph::WARNING), format!("Files unavailable: {reason}"), p.warning),
+        FileSearchStatus::Searching if app.results.is_empty() => (None, "Searching files…".to_string(), p.text_muted),
+        _ if app.results.is_empty() => (None, "No matches".to_string(), p.text_muted),
+        _ => return,
+    };
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        if let Some(icon) = icon {
+            ui.label(egui::RichText::new(icon).font(theme::icon(12.0)).color(color));
+        }
+        ui.label(egui::RichText::new(text).font(theme::text(12.0)).color(color));
+    });
+}
+
+fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let p = app.palette;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("Pinned").font(theme::semibold(12.0)).color(p.text_muted));
+    });
+    ui.add_space(4.0);
+
+    let pins = app.config.pinned.clone();
+
+    let columns = ((ui.available_width() + TILE_GAP) / (TILE_SIZE.x + TILE_GAP)).floor().max(1.0) as usize;
+    for (row_index, row) in pins.chunks(columns).enumerate() {
+        if row_index > 0 {
+            ui.add_space(TILE_GAP);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = TILE_GAP;
+            for (column_index, pin) in row.iter().enumerate() {
+                let index = row_index * columns + column_index;
+                let (rect, response) = ui.allocate_exact_size(TILE_SIZE, Sense::click_and_drag());
+                let selected = index == app.selected;
+                let dragged_over = response.dnd_hover_payload::<usize>().is_some_and(|from| *from != index);
+                let fill = if selected || dragged_over {
+                    p.selection
+                } else if response.hovered() {
+                    p.surface
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), fill);
+                if dragged_over {
+                    ui.painter().rect_stroke(rect, CornerRadius::same(INNER_RADIUS), Stroke::new(1.0, p.accent), StrokeKind::Inside);
+                }
+                let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 32.0), vec2(TILE_ICON, TILE_ICON));
+                draw_icon(app, ui, &pin.target, ResultKind::App, icon_rect);
+                let name = elided(ui, &pin.name, theme::text(12.0), p.text, TILE_SIZE.x - 10.0);
+                ui.painter().galley(pos2(rect.center().x - name.size().x / 2.0, rect.bottom() - 26.0), name, p.text);
+
+                response.dnd_set_drag_payload(index);
+                if let Some(from) = response.dnd_release_payload::<usize>() {
+                    actions.push(Action::MovePin { from: *from, to: index });
+                }
+                if response.clicked() {
+                    actions.push(Action::Launch(pin.target.clone()));
+                }
+                let count = pins.len();
+                response.on_hover_text(&pin.name).context_menu(|ui| {
+                    if menu_entry(ui, glyph::OPEN, "Open") {
+                        actions.push(Action::Launch(pin.target.clone()));
+                    }
+                    if menu_entry(ui, glyph::ADMIN, "Run as administrator") {
+                        actions.push(Action::LaunchAsAdmin(pin.target.clone()));
+                    }
+                    if pin.target.file_path().is_some() && menu_entry(ui, glyph::FOLDER, "Show in folder") {
+                        actions.push(Action::Reveal(pin.target.clone()));
+                    }
+                    ui.separator();
+                    if index > 0 && menu_entry(ui, glyph::LEFT, "Move left") {
+                        actions.push(Action::MovePin { from: index, to: index - 1 });
+                    }
+                    if index + 1 < count && menu_entry(ui, glyph::RIGHT, "Move right") {
+                        actions.push(Action::MovePin { from: index, to: index + 1 });
+                    }
+                    if menu_entry(ui, glyph::UNPIN, "Unpin") {
+                        actions.push(Action::TogglePin { name: pin.name.clone(), target: pin.target.clone() });
+                    }
+                });
+            }
+        });
+    }
+}

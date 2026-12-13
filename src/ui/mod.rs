@@ -1,0 +1,901 @@
+//! The launcher window: state, show/hide, search and actions. Drawing lives in
+//! `search_view` and `settings_view`.
+
+mod search_view;
+mod settings_view;
+pub mod theme;
+
+use crate::{
+    config::{Backdrop, Config, LaunchHistory, LaunchTarget},
+    everything::{EverythingSearch, FileHit, SearchOutcome, SearchRequest},
+    glass::{Glass, GlassShape},
+    hotkey,
+    icons::IconCache,
+    ranking::{self, ResultKind},
+    shell::{self, InstalledApp},
+    dismiss, event_log,
+    signal::{self, HideReason},
+    test_control::{Command, TestControl},
+    window,
+};
+use eframe::egui;
+use std::{
+    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
+};
+use windows::Win32::Foundation::HWND;
+
+/// The installed-apps list is re-read when the launcher is shown after this long.
+const APP_LIST_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// Everything is asked only once the query is at least this long.
+const MIN_FILE_QUERY_CHARS: usize = 2;
+/// File results with the same name, beyond this many, are left out.
+const MAX_FILES_WITH_SAME_NAME: usize = 2;
+/// After showing, keep trying to take focus for this long.
+pub const FOCUS_ATTEMPT_WINDOW: Duration = Duration::from_millis(600);
+/// Time between attempts to take focus.
+const FOCUS_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Debug)]
+pub struct ResultItem {
+    pub title: String,
+    pub subtitle: String,
+    pub kind: ResultKind,
+    pub target: LaunchTarget,
+    pub score: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Search,
+    Settings,
+}
+
+/// Transparent space around everything drawn, in points. egui's anti-aliased edges
+/// reach about half a pixel past a shape, and the window cuts off whatever lies outside it.
+pub const EDGE_MARGIN: f32 = 2.0;
+
+/// The window's width for content `content_width` points wide.
+pub fn window_width(content_width: f32) -> f32 {
+    content_width + 2.0 * EDGE_MARGIN
+}
+
+/// Test mode (`--test`): see `main.rs` and `test_control`.
+#[derive(Clone, Copy, Debug)]
+pub struct TestMode {
+    /// Screen pixel of the window's top-left corner.
+    pub position: (i32, i32),
+}
+
+/// A test command waiting for the launcher to settle before it is answered.
+struct PendingReply {
+    /// The frame in which the launcher was last seen settled; the reply goes out in the
+    /// next frame, by which time that frame is on screen.
+    settled_in_frame: Option<u64>,
+}
+
+/// Something the user asked for while a view was being drawn, carried out after.
+pub enum Action {
+    Launch(LaunchTarget),
+    LaunchAsAdmin(LaunchTarget),
+    Reveal(LaunchTarget),
+    CopyPath(LaunchTarget),
+    TogglePin { name: String, target: LaunchTarget },
+    MovePin { from: usize, to: usize },
+    OpenSettings,
+    CloseSettings,
+    Hide,
+}
+
+/// State of the file search for the query on screen.
+pub enum FileSearchStatus {
+    Off,
+    Searching,
+    Done,
+    Unavailable(String),
+}
+
+pub struct LauncherApp {
+    hwnd: Option<HWND>,
+    pub config: Config,
+    history: LaunchHistory,
+    pub palette: theme::Palette,
+    /// Light or dark mode and accent colour from Windows, read when the launcher is shown.
+    windows_colours: Option<theme::WindowsColours>,
+    /// None when the compositor is unavailable; the tint is then opaque.
+    glass: Option<Glass>,
+    /// Rounded shapes drawn this frame (rect, corner radius in points), which get glass behind them.
+    glass_shapes: Vec<(egui::Rect, f32)>,
+    /// The shapes the window is clipped to, in pixels.
+    window_clip: Vec<window::RoundedRect>,
+
+    apps: Vec<InstalledApp>,
+    apps_loaded_at: Option<Instant>,
+    apps_incoming: Option<Receiver<Vec<InstalledApp>>>,
+
+    everything: EverythingSearch,
+    /// Hits for the newest query Everything has answered.
+    file_hits: Vec<FileHit>,
+    pub file_status: FileSearchStatus,
+    query_id: u64,
+
+    pub icons: IconCache,
+
+    pub query: String,
+    /// The query `results` were computed for.
+    results_query: String,
+    pub results: Vec<ResultItem>,
+    /// Highlighted result, or highlighted pinned tile when the query is empty.
+    pub selected: usize,
+    pub view: View,
+
+    visible: bool,
+    shown_at: Instant,
+    /// Set once the window is in front after showing, or `FOCUS_ATTEMPT_WINDOW` has passed.
+    done_asking_for_focus: bool,
+    focus_attempts: u32,
+    last_focus_attempt: Instant,
+    /// Whether this showing has tried taking focus with Alt held (see `window::take_focus`).
+    tried_focus_with_alt: bool,
+    pub focus_query_next_frame: bool,
+    /// Content height last sent to the window, in points.
+    last_height: f32,
+    /// Typed into the search box the first time the launcher is shown (--query).
+    first_query: Option<String>,
+    /// Where the mouse pointer was when the window appeared under it.
+    pointer_at_show: Option<egui::Pos2>,
+    /// The mouse has moved since the window appeared; until then, hovering a row does
+    /// not select it (the window can appear under a pointer that is standing still).
+    pub pointer_moved_since_shown: bool,
+
+    /// How bright the screen was where the window last appeared; the palette's tint
+    /// opacity depends on it.
+    brightness_behind: Option<window::BrightnessBehind>,
+
+    test_mode: Option<TestMode>,
+    test_control: Option<TestControl>,
+    pending_reply: Option<PendingReply>,
+    frame_number: u64,
+}
+
+impl LauncherApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        show_on_start: bool,
+        first_query: Option<String>,
+        test_mode: Option<TestMode>,
+    ) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        signal::set_ui_context(ctx.clone());
+        let config = Config::load();
+        let hwnd = window::hwnd_from(cc);
+        let mut glass = None;
+        if let Some(hwnd) = hwnd {
+            window::make_launcher_window(hwnd, test_mode.is_some());
+            window::turn_off_dwm_frame(hwnd);
+            window::clip_to_shapes(hwnd, &[]);
+            glass = Glass::new(hwnd).ok();
+            let glass_window = glass.as_ref().map(|g| g.window());
+            if test_mode.is_none() {
+                dismiss::spawn(hwnd, glass_window);
+            } else {
+                dismiss::remember_windows(hwnd, glass_window);
+            }
+        }
+        let windows_colours = theme::WindowsColours::read();
+        let palette = theme::Palette::new(&config.appearance, windows_colours, glass.is_some(), None);
+        theme::install_fonts(&ctx);
+        theme::apply_style(&ctx, &palette);
+
+        let wake = {
+            let ctx = ctx.clone();
+            move || ctx.request_repaint()
+        };
+        let test_control = test_mode.and_then(|_| TestControl::spawn(&crate::config::data_dir().join("control-port"), wake.clone()).ok());
+        let mut app = Self {
+            hwnd,
+            history: LaunchHistory::load(),
+            palette,
+            windows_colours,
+            glass,
+            glass_shapes: Vec::new(),
+            window_clip: Vec::new(),
+            apps: Vec::new(),
+            apps_loaded_at: None,
+            apps_incoming: None,
+            everything: EverythingSearch::spawn(wake.clone()),
+            file_hits: Vec::new(),
+            file_status: FileSearchStatus::Off,
+            query_id: 0,
+            icons: IconCache::spawn(wake),
+            query: String::new(),
+            results_query: String::new(),
+            results: Vec::new(),
+            selected: 0,
+            view: View::Search,
+            visible: false,
+            shown_at: Instant::now(),
+            done_asking_for_focus: true,
+            focus_attempts: 0,
+            last_focus_attempt: Instant::now(),
+            tried_focus_with_alt: false,
+            focus_query_next_frame: false,
+            last_height: 0.0,
+            first_query,
+            pointer_at_show: None,
+            pointer_moved_since_shown: false,
+            brightness_behind: None,
+            test_mode,
+            test_control,
+            pending_reply: None,
+            frame_number: 0,
+            config,
+        };
+        app.reload_apps(&ctx);
+        if show_on_start {
+            signal::request_toggle(signal::ToggleSource::StartedWithShow);
+        }
+        app
+    }
+
+    fn reload_apps(&mut self, ctx: &egui::Context) {
+        if self.apps_incoming.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            shell::init_com_for_this_thread();
+            let mut apps = shell::list_installed_apps();
+            let games = crate::steam::list_installed_games();
+            // A Start menu entry with a game's name starts it without Steam; the Steam entry wins.
+            apps.retain(|app| !games.iter().any(|game| game.name.eq_ignore_ascii_case(&app.name)));
+            apps.extend(games);
+            let _ = tx.send(apps);
+            ctx.request_repaint();
+        });
+        self.apps_incoming = Some(rx);
+    }
+
+    fn show(&mut self, ctx: &egui::Context, trigger: &str) {
+        event_log::write(format_args!(
+            "shown by {trigger}; {} was in front",
+            event_log::describe_window(window::foreground_window())
+        ));
+        self.query = self.first_query.take().unwrap_or_default();
+        self.results_query = String::from("\u{0}"); // forces a recompute
+        self.selected = 0;
+        self.view = View::Search;
+        if self.config.appearance.match_windows {
+            self.windows_colours = theme::WindowsColours::read();
+        }
+        if self.apps_loaded_at.is_none_or(|t| t.elapsed() > APP_LIST_MAX_AGE) {
+            self.reload_apps(ctx);
+        }
+        if let Some(hwnd) = self.hwnd {
+            match self.test_mode {
+                Some(test) => window::place_at(hwnd, test.position),
+                None => window::place_on_cursor_monitor(hwnd),
+            }
+            let tallest = search_view::tallest_height(self.config.search.max_results) * ctx.pixels_per_point();
+            self.brightness_behind = window::brightness_behind(hwnd, tallest.ceil() as i32);
+        }
+        self.refresh_palette(ctx);
+        // Shown without activating, and focus is then taken by `take_focus_after_showing`
+        // in this same frame. egui's Visible command shows the window with an activating
+        // show, which Windows refuses from a background process; while it was refused,
+        // the window showed a title bar. egui's Focus command is not used either: winit
+        // presses Alt for it, which reaches whichever window is in front.
+        match self.hwnd {
+            Some(hwnd) => window::set_visible_without_activating(hwnd, true),
+            None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true)),
+        }
+        self.visible = true;
+        self.shown_at = Instant::now();
+        self.done_asking_for_focus = self.test_mode.is_some();
+        self.focus_attempts = 0;
+        self.tried_focus_with_alt = false;
+        window::report_frame_messages_again();
+        // A request left from before this showing is stale.
+        let _ = signal::take_hide_request();
+        if self.test_mode.is_none() && self.config.behaviour.hide_when_focus_lost {
+            dismiss::start_watching();
+        }
+        self.focus_query_next_frame = true;
+        self.pointer_at_show = None;
+        self.pointer_moved_since_shown = false;
+    }
+
+    fn hide(&mut self, ctx: &egui::Context, reason: &str) {
+        event_log::write(format_args!("hidden: {reason}"));
+        dismiss::stop_watching();
+        match self.hwnd {
+            Some(hwnd) => window::set_visible_without_activating(hwnd, false),
+            None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
+        }
+        self.visible = false;
+        // Otherwise the last shapes would show for a frame before the next ones are set.
+        if let Some(glass) = &mut self.glass {
+            glass.set_shapes(&[]);
+        }
+        if let Some(hwnd) = self.hwnd {
+            window::clip_to_shapes(hwnd, &[]);
+        }
+        if let Some(glass) = &self.glass {
+            window::clip_to_shapes(glass.window(), &[]);
+        }
+        self.window_clip.clear();
+    }
+
+    fn refresh_palette(&mut self, ctx: &egui::Context) {
+        let palette = theme::Palette::new(&self.config.appearance, self.windows_colours, self.glass.is_some(), self.brightness_behind);
+        if palette != self.palette {
+            self.palette = palette;
+            theme::apply_style(ctx, &palette);
+        }
+    }
+
+    /// The fill and edge of a rounded shape, to paint; also puts glass behind it.
+    pub fn glass_shape(&mut self, rect: egui::Rect, corner_radius: f32, edge: egui::Color32) -> egui::Shape {
+        self.glass_shapes.push((rect, corner_radius));
+        egui::Shape::Rect(egui::epaint::RectShape::new(
+            rect,
+            egui::CornerRadius::same(corner_radius.round() as u8),
+            self.palette.tint,
+            egui::Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        ))
+    }
+
+    /// Puts glass behind this frame's shapes and clips the window to them. Open menus
+    /// and tooltips are added to the clip, but get no glass (they are nearly opaque).
+    fn update_window_shape(&mut self, ctx: &egui::Context) {
+        let scale = ctx.pixels_per_point();
+        let to_pixels = |rect: egui::Rect, radius: f32| window::RoundedRect {
+            x: rect.min.x * scale,
+            y: rect.min.y * scale,
+            width: rect.width() * scale,
+            height: rect.height() * scale,
+            corner_radius: radius * scale,
+        };
+        let shapes: Vec<window::RoundedRect> = self.glass_shapes.iter().map(|(rect, radius)| to_pixels(*rect, *radius)).collect();
+        if let Some(glass) = &mut self.glass {
+            let wants_glass = self.config.appearance.backdrop == Backdrop::Glass;
+            let glass_shapes: Vec<GlassShape> = if wants_glass {
+                shapes
+                    .iter()
+                    .map(|s| GlassShape { x: s.x, y: s.y, width: s.width, height: s.height, corner_radius: s.corner_radius })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            glass.set_shapes(&glass_shapes);
+        }
+
+        let menu_radius = ctx.global_style().visuals.menu_corner_radius.nw as f32;
+        let mut clip = shapes;
+        ctx.memory(|memory| {
+            for layer in memory.areas().visible_layer_ids() {
+                if matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip) {
+                    if let Some(rect) = memory.area_rect(layer.id) {
+                        clip.push(to_pixels(rect, menu_radius));
+                    }
+                }
+            }
+        });
+        if clip != self.window_clip {
+            if let Some(hwnd) = self.hwnd {
+                window::clip_to_shapes(hwnd, &clip);
+            }
+            // So that clicks around the shapes reach the windows behind, not the glass.
+            if let Some(glass) = &self.glass {
+                window::clip_to_shapes(glass.window(), &clip);
+            }
+            self.window_clip = clip;
+        }
+    }
+
+    fn receive_background_work(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.apps_incoming {
+            if let Ok(apps) = rx.try_recv() {
+                self.apps = apps;
+                self.apps_loaded_at = Some(Instant::now());
+                self.apps_incoming = None;
+                self.results_query = String::from("\u{0}");
+            }
+        }
+        let mut file_results_changed = false;
+        for outcome in self.everything.outcomes.try_iter() {
+            match outcome {
+                SearchOutcome::Hits { query_id, hits } if query_id == self.query_id => {
+                    self.file_hits = hits;
+                    self.file_status = FileSearchStatus::Done;
+                    file_results_changed = true;
+                }
+                SearchOutcome::Unavailable { query_id, reason } if query_id == self.query_id => {
+                    self.file_hits.clear();
+                    self.file_status = FileSearchStatus::Unavailable(reason);
+                    file_results_changed = true;
+                }
+                _ => {} // answer to an older query
+            }
+        }
+        if file_results_changed {
+            self.rebuild_results();
+        }
+        self.icons.receive(ctx);
+    }
+
+    /// Re-ranks apps for the current query and asks Everything for files.
+    fn on_query_changed(&mut self) {
+        self.results_query = self.query.clone();
+        self.selected = 0;
+        let query = self.query.trim();
+        let search = &self.config.search;
+        if search.everything_enabled && query.chars().count() >= MIN_FILE_QUERY_CHARS {
+            self.query_id += 1;
+            self.everything.search(SearchRequest {
+                query_id: self.query_id,
+                text: query.to_string(),
+                excluded_paths: search.excluded_paths.clone(),
+                instance: search.everything_instance.clone(),
+            });
+            self.file_status = FileSearchStatus::Searching;
+        } else {
+            self.query_id += 1;
+            self.file_hits.clear();
+            self.file_status = FileSearchStatus::Off;
+        }
+        // Until Everything answers, the previous file hits stay, re-scored against the
+        // new query, so the list does not flicker on every keystroke.
+        self.rebuild_results();
+    }
+
+    fn rebuild_results(&mut self) {
+        let query = self.query.trim();
+        self.results.clear();
+        if query.is_empty() {
+            return;
+        }
+        let uses_search_syntax = query.contains([':', '"', '|', '<', '>', '!', '*', '?', '\\']);
+
+        for app in &self.apps {
+            if let Some(score) = ranking::name_match_score(&app.name, query) {
+                self.results.push(ResultItem {
+                    title: app.name.clone(),
+                    subtitle: "App".into(),
+                    kind: ResultKind::App,
+                    score: score + ranking::history_bonus(self.history.get(&app.target)),
+                    target: app.target.clone(),
+                });
+            }
+        }
+        let app_paths: std::collections::HashSet<String> = self
+            .results
+            .iter()
+            .filter_map(|r| r.target.file_path().map(|p| p.to_lowercase()))
+            .collect();
+        // Steam's Start menu shortcuts are "<game name>.url" files.
+        let steam_shortcut_names: std::collections::HashSet<String> = self
+            .results
+            .iter()
+            .filter(|r| matches!(r.target, LaunchTarget::SteamGame { .. }))
+            .map(|r| format!("{}.url", r.title.to_lowercase()))
+            .collect();
+
+        for hit in &self.file_hits {
+            if app_paths.contains(&hit.full_path.to_lowercase()) || steam_shortcut_names.contains(&hit.name.to_lowercase()) {
+                continue;
+            }
+            // Search syntax and path queries match in ways the name scorer cannot see.
+            let name_score = match ranking::file_name_score(&hit.name, query) {
+                Some(s) => s,
+                None if uses_search_syntax => 400,
+                None => continue,
+            };
+            let kind = if hit.is_folder { ResultKind::Folder } else { ResultKind::File };
+            let target = LaunchTarget::Path { path: hit.full_path.clone() };
+            let folder = hit.full_path.rsplit_once('\\').map_or("", |(dir, _)| dir).to_string();
+            self.results.push(ResultItem {
+                title: hit.name.clone(),
+                subtitle: folder,
+                kind,
+                score: name_score
+                    + ranking::kind_adjustment(kind)
+                    + ranking::everything_opened_bonus(hit.opened_count)
+                    + ranking::history_bonus(self.history.get(&target)),
+                target,
+            });
+        }
+        self.results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.len().cmp(&b.title.len())));
+        // Copies of one file name in many folders would fill the list; keep the best few.
+        let mut copies_shown: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        self.results.retain(|r| {
+            if r.kind == ResultKind::App {
+                return true;
+            }
+            let shown = copies_shown.entry(r.title.to_lowercase()).or_default();
+            *shown += 1;
+            *shown <= MAX_FILES_WITH_SAME_NAME
+        });
+        let pins_first = self.pins_containing(query);
+        self.results.retain(|r| !pins_first.iter().any(|pin| pin.target == r.target));
+        self.results.splice(0..0, pins_first);
+        self.results.truncate(self.config.search.max_results.max(1));
+        self.selected = self.selected.min(self.results.len().saturating_sub(1));
+    }
+
+    /// Pins whose name contains every word of the query, as results to show above all
+    /// others: the best name match first, then in pin order. A pinned file is listed even
+    /// when Everything did not return it (it is not asked for one-letter queries).
+    fn pins_containing(&self, query: &str) -> Vec<ResultItem> {
+        let mut found: Vec<(i32, ResultItem)> = self
+            .config
+            .pinned
+            .iter()
+            .filter(|pin| ranking::contains_every_word(&pin.name, query))
+            .map(|pin| (ranking::name_match_score(&pin.name, query).unwrap_or(0), self.pin_as_result(pin)))
+            .collect();
+        // Stable, so equal scores keep the pins' order.
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.into_iter().map(|(_, item)| item).collect()
+    }
+
+    /// The pin as the search would show it: the same row when the search found it.
+    fn pin_as_result(&self, pin: &crate::config::PinnedItem) -> ResultItem {
+        if let Some(found) = self.results.iter().find(|r| r.target == pin.target) {
+            return found.clone();
+        }
+        let (kind, subtitle) = match &pin.target {
+            LaunchTarget::Path { path } => {
+                let kind = if std::path::Path::new(path).is_dir() { ResultKind::Folder } else { ResultKind::File };
+                (kind, path.rsplit_once('\\').map_or("", |(folder, _)| folder).to_string())
+            }
+            _ => (ResultKind::App, "App".to_string()),
+        };
+        ResultItem { title: pin.name.clone(), subtitle, kind, target: pin.target.clone(), score: 0 }
+    }
+
+    fn launch(&mut self, ctx: &egui::Context, target: LaunchTarget, as_admin: bool) {
+        let launched = if as_admin { shell::launch_as_admin(&target) } else { shell::launch(&target) };
+        if launched {
+            self.history.record_launch(&target);
+            if let LaunchTarget::Path { path } = &target {
+                self.everything.record_opened(path, &self.config.search.everything_instance);
+            }
+            self.hide(ctx, "launched a result");
+        }
+    }
+
+    pub fn apply(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Launch(target) => self.launch(ctx, target, false),
+            Action::LaunchAsAdmin(target) => self.launch(ctx, target, true),
+            Action::Reveal(target) => {
+                if shell::reveal_in_explorer(&target) {
+                    self.hide(ctx, "showed a result in its folder");
+                }
+            }
+            Action::CopyPath(target) => ctx.copy_text(target.file_path().unwrap_or_else(|| target.shell_path())),
+            Action::TogglePin { name, target } => {
+                self.config.toggle_pin(&name, &target);
+                self.config.save();
+            }
+            Action::MovePin { from, to } => {
+                let pins = &mut self.config.pinned;
+                if from < pins.len() && to < pins.len() {
+                    let item = pins.remove(from);
+                    pins.insert(to, item);
+                    self.selected = to;
+                    self.config.save();
+                }
+            }
+            Action::OpenSettings => self.view = View::Settings,
+            Action::CloseSettings => {
+                self.view = View::Search;
+                self.focus_query_next_frame = true;
+            }
+            Action::Hide => self.hide(ctx, "Escape"),
+        }
+    }
+
+    /// Re-applies settings that live outside the config file.
+    pub fn settings_changed(&mut self, ctx: &egui::Context, previous: &Config) {
+        let config = &self.config;
+        if config.appearance != previous.appearance {
+            if config.appearance.match_windows && !previous.appearance.match_windows {
+                self.windows_colours = theme::WindowsColours::read();
+            }
+            self.refresh_palette(ctx);
+        }
+        let config = &self.config;
+        if config.hotkeys != previous.hotkeys {
+            hotkey::apply(&config.hotkeys);
+        }
+        if config.behaviour.start_with_windows != previous.behaviour.start_with_windows {
+            shell::set_start_with_windows(config.behaviour.start_with_windows);
+        }
+        if config.search != previous.search {
+            self.results_query = String::from("\u{0}");
+        }
+        config.save();
+    }
+
+    /// Sizes the window to its content.
+    fn fit_height(&mut self, ctx: &egui::Context, content_height: f32) {
+        let height = content_height.ceil();
+        if (height - self.last_height).abs() >= 1.0 {
+            self.last_height = height;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(window_width(self.config.appearance.width), height)));
+        }
+    }
+
+    fn track_pointer(&mut self, ctx: &egui::Context) {
+        if self.pointer_moved_since_shown {
+            return;
+        }
+        let position = ctx.input(|i| i.pointer.latest_pos());
+        match (self.pointer_at_show, position) {
+            (None, Some(p)) => self.pointer_at_show = Some(p),
+            (Some(start), Some(p)) if start.distance(p) > 4.0 => self.pointer_moved_since_shown = true,
+            _ => {}
+        }
+    }
+
+    /// Asks for focus every frame after showing, until the window is in front or
+    /// `FOCUS_ATTEMPT_WINDOW` has passed, and logs how that went. Hiding when focus is
+    /// lost is `dismiss`'s job.
+    fn take_focus_after_showing(&mut self, ctx: &egui::Context) {
+        let Some(hwnd) = self.hwnd else { return };
+        if self.done_asking_for_focus {
+            return;
+        }
+        if !window::is_visible(hwnd) {
+            ctx.request_repaint();
+            return;
+        }
+        let since_last = self.last_focus_attempt.elapsed();
+        if self.focus_attempts > 0 && since_last < FOCUS_RETRY_INTERVAL {
+            ctx.request_repaint_after(FOCUS_RETRY_INTERVAL - since_last);
+            return;
+        }
+        self.focus_attempts += 1;
+        self.last_focus_attempt = Instant::now();
+        let result = window::take_focus(hwnd, !self.tried_focus_with_alt);
+        if matches!(result, window::FocusResult::TookWithAltHeld | window::FocusResult::Refused) {
+            self.tried_focus_with_alt = true;
+        }
+        let elapsed_ms = self.shown_at.elapsed().as_millis();
+        if result != window::FocusResult::Refused {
+            self.done_asking_for_focus = true;
+            if result != window::FocusResult::AlreadyInFront || self.focus_attempts > 1 {
+                event_log::write(format_args!(
+                    "window {} on attempt {}, {elapsed_ms} ms after showing",
+                    result.label(),
+                    self.focus_attempts
+                ));
+            }
+        } else if self.shown_at.elapsed() >= FOCUS_ATTEMPT_WINDOW {
+            self.done_asking_for_focus = true;
+            event_log::write(format_args!(
+                "no focus after {} attempts in {elapsed_ms} ms; {} is in front",
+                self.focus_attempts,
+                event_log::describe_window(window::foreground_window())
+            ));
+        } else {
+            ctx.request_repaint_after(FOCUS_RETRY_INTERVAL);
+        }
+    }
+
+    /// Acts on the dismiss thread's requests.
+    fn hide_when_dismissed(&mut self, ctx: &egui::Context) {
+        let Some(reason) = signal::take_hide_request() else { return };
+        if !self.visible || self.test_mode.is_some() || !self.config.behaviour.hide_when_focus_lost {
+            return;
+        }
+        let program = |raw: isize| event_log::describe_window(HWND(raw as *mut _));
+        let why = match reason {
+            HideReason::ClickedOutside { on } => format!("clicked outside, on {}", program(on)),
+            HideReason::OtherWindowInFront { window } => format!("{} came to the front", program(window)),
+        };
+        self.hide(ctx, &why);
+    }
+}
+
+/// Test mode: applying control commands and answering them once settled.
+impl LauncherApp {
+    /// Applies waiting control commands; input commands become this frame's input.
+    fn apply_test_commands(&mut self, ctx: &egui::Context, input: &mut Vec<egui::Event>) {
+        let Some(control) = &self.test_control else { return };
+        let commands: Vec<Command> = control.commands.try_iter().collect();
+        for command in commands {
+            match command {
+                Command::Show => {
+                    if !self.visible {
+                        self.show(ctx, "test command");
+                    }
+                }
+                Command::Hide => {
+                    if self.visible {
+                        self.hide(ctx, "test command");
+                    }
+                }
+                Command::Query(text) => {
+                    self.query = text;
+                    self.view = View::Search;
+                }
+                Command::Input(events) => input.extend(events),
+                Command::ClickTarget { x, y } => {
+                    let (left, top, _, _) = self.hwnd.map(window::screen_rect).unwrap_or_default();
+                    let point = windows::Win32::Foundation::POINT { x: left + x, y: top + y };
+                    let lands = match dismiss::window_outside_launcher_at(point) {
+                        Some(under) => format!("outside, on {}", event_log::program_of(under)),
+                        None => "on the launcher".to_string(),
+                    };
+                    if let Some(control) = &self.test_control {
+                        let _ = control.replies.send(format!("ok click at {x},{y} lands {lands}"));
+                    }
+                    continue;
+                }
+                Command::State => {
+                    let reply = format!("ok {}", self.describe_state(ctx));
+                    if let Some(control) = &self.test_control {
+                        let _ = control.replies.send(reply);
+                    }
+                    continue;
+                }
+            }
+            self.pending_reply = Some(PendingReply { settled_in_frame: None });
+            ctx.request_repaint();
+        }
+    }
+
+    /// Nothing is still on its way: apps listed, files searched, icons loaded, and the
+    /// window at the size and visibility asked for.
+    fn is_settled(&self, ctx: &egui::Context) -> bool {
+        let background_done = self.apps_incoming.is_none()
+            && self.apps_loaded_at.is_some()
+            && !matches!(self.file_status, FileSearchStatus::Searching)
+            && !self.icons.loading();
+        let window_matches = self.hwnd.is_none_or(|hwnd| {
+            let visible = window::is_visible(hwnd);
+            let height_points = window::screen_rect(hwnd).3 as f32 / ctx.pixels_per_point();
+            visible == self.visible && (!visible || (height_points - self.last_height).abs() < 1.5)
+        });
+        background_done && window_matches
+    }
+
+    /// Called at the end of every frame while a command waits for its reply.
+    fn note_whether_settled(&mut self, ctx: &egui::Context) {
+        let settled = self.is_settled(ctx);
+        let frame = self.frame_number;
+        let Some(pending) = &mut self.pending_reply else { return };
+        if settled {
+            pending.settled_in_frame.get_or_insert(frame);
+            ctx.request_repaint();
+        } else {
+            pending.settled_in_frame = None;
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    /// Called at the start of every frame: answers a command whose settled frame has
+    /// been drawn, provided nothing has changed since.
+    fn send_settled_reply(&mut self, ctx: &egui::Context) {
+        let ready = self.pending_reply.as_ref().and_then(|p| p.settled_in_frame).is_some_and(|f| f < self.frame_number);
+        if ready {
+            self.pending_reply = None;
+            let reply = format!("ok {}", self.describe_state(ctx));
+            if let Some(control) = &self.test_control {
+                let _ = control.replies.send(reply);
+            }
+        }
+    }
+
+    fn describe_state(&self, ctx: &egui::Context) -> String {
+        let scale = ctx.pixels_per_point();
+        let (x, y, width, height) = self.hwnd.map(window::screen_rect).unwrap_or_default();
+        let shapes: Vec<String> = self
+            .glass_shapes
+            .iter()
+            .map(|(r, radius)| {
+                format!("{:.0},{:.0},{:.0}x{:.0}/r{:.0}", r.min.x * scale, r.min.y * scale, r.width() * scale, r.height() * scale, radius * scale)
+            })
+            .collect();
+        let view = match self.view {
+            View::Search => "search",
+            View::Settings => "settings",
+        };
+        let file_search = match &self.file_status {
+            FileSearchStatus::Off => "off".to_string(),
+            FileSearchStatus::Searching => "searching".to_string(),
+            FileSearchStatus::Done => "done".to_string(),
+            FileSearchStatus::Unavailable(reason) => format!("unavailable({reason})"),
+        };
+        let behind = match self.brightness_behind {
+            Some(b) => format!("{:.0}..{:.0}", b.darkest, b.brightest),
+            None => "unknown".into(),
+        };
+        format!(
+            "visible={} view={view} query={:?} results={} pinned={} selected={} file_search={file_search} \
+             theme={} brightness_behind={behind} tint_opacity={:.2} \
+             window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
+            if self.visible { "yes" } else { "no" },
+            self.query,
+            self.results.len(),
+            self.config.pinned.len(),
+            self.selected,
+            if self.palette.dark { "dark" } else { "light" },
+            f32::from(self.palette.tint.a()) / 255.0,
+            shapes.join(" "),
+        )
+    }
+}
+
+impl eframe::App for LauncherApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if self.test_mode.is_none() {
+            return;
+        }
+        // Test mode sees only the input the control channel sends.
+        raw_input.events.clear();
+        raw_input.focused = true;
+        let mut injected = Vec::new();
+        self.apply_test_commands(ctx, &mut injected);
+        raw_input.events.extend(injected);
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_number += 1;
+        self.send_settled_reply(ctx);
+        if let Some(source) = signal::take_toggle_request() {
+            if self.visible { self.hide(ctx, source.label()) } else { self.show(ctx, source.label()) }
+        }
+        self.hide_when_dismissed(ctx);
+        if let Some(messages) = window::take_frame_messages() {
+            event_log::write(format_args!("window got: {messages}"));
+        }
+        self.receive_background_work(ctx);
+        if self.query != self.results_query {
+            self.on_query_changed();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.draw(ui, &ctx);
+        if self.pending_reply.is_some() {
+            self.note_whether_settled(&ctx);
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        window::transparent_clear_color()
+    }
+}
+
+impl LauncherApp {
+    fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        if !self.visible {
+            return;
+        }
+        self.take_focus_after_showing(&ctx);
+        self.track_pointer(&ctx);
+
+        self.glass_shapes.clear();
+        let mut actions = Vec::new();
+        let content_area = ui.max_rect().shrink(EDGE_MARGIN);
+        let content_height = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(content_area), |ui| match self.view {
+                View::Search => search_view::draw(self, ui, &mut actions),
+                View::Settings => settings_view::draw(self, ui, &mut actions),
+            })
+            .inner;
+        self.update_window_shape(&ctx);
+        for action in actions {
+            self.apply(&ctx, action);
+        }
+        self.fit_height(&ctx, content_height + 2.0 * EDGE_MARGIN);
+    }
+}
