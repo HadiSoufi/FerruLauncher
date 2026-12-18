@@ -3,16 +3,17 @@
 //! The glass lives in a second window, kept directly beneath the launcher window with
 //! the same position, size and visibility (Windows draws a window's compositor visuals
 //! above its own pixels, so they cannot share one window). That window has no pixels
-//! of its own, only compositor visuals: each shape is a sprite filled with the host
-//! backdrop brush (whatever is behind the window, blurred) and clipped to a rounded
-//! rectangle, so the glass has smooth curved edges and everything else stays fully
-//! transparent. egui draws the tint and content in the launcher window above it.
+//! of its own, only compositor visuals: each shape is a container clipped to a rounded
+//! rectangle, holding a sprite filled with the host backdrop brush (whatever is behind
+//! the window, blurred) and a sprite of the tint colour above it. Blur and tint share
+//! the clip, so they share one smooth edge, and everything else stays fully
+//! transparent. egui draws the outlines and content in the launcher window above it.
 
 use windows::{
     System::DispatcherQueueController,
     UI::Composition::{
-        CompositionBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
-        Desktop::DesktopWindowTarget, SpriteVisual,
+        CompositionBrush, CompositionColorBrush, CompositionRoundedRectangleGeometry, Compositor,
+        ContainerVisual, Desktop::DesktopWindowTarget,
     },
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -50,8 +51,18 @@ pub struct GlassShape {
     pub corner_radius: f32,
 }
 
+/// The tint laid over the blur, as straight (not premultiplied) RGBA.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Tint {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
 struct Pane {
-    sprite: SpriteVisual,
+    /// Clipped to `outline`; holds the blur and the tint, each filling it.
+    container: ContainerVisual,
     outline: CompositionRoundedRectangleGeometry,
 }
 
@@ -64,9 +75,12 @@ pub struct Glass {
     _target: DesktopWindowTarget,
     root: ContainerVisual,
     backdrop: CompositionBrush,
+    /// Shared by every pane's tint sprite.
+    tint_brush: CompositionColorBrush,
     panes: Vec<Pane>,
     /// What the panes currently show, so unchanged frames send nothing.
     shown: Vec<GlassShape>,
+    shown_tint: Tint,
 }
 
 impl Glass {
@@ -89,7 +103,19 @@ impl Glass {
         let root = compositor.CreateContainerVisual()?;
         target.SetRoot(&root)?;
         let backdrop: CompositionBrush = compositor.CreateHostBackdropBrush()?.cast()?;
-        Ok(Self { backdrop_window: backdrop_window, _dispatcher: dispatcher, compositor, _target: target, root, backdrop, panes: Vec::new(), shown: Vec::new() })
+        let tint_brush = compositor.CreateColorBrushWithColor(windows::UI::Color::default())?;
+        Ok(Self {
+            backdrop_window,
+            _dispatcher: dispatcher,
+            compositor,
+            _target: target,
+            root,
+            backdrop,
+            tint_brush,
+            panes: Vec::new(),
+            shown: Vec::new(),
+            shown_tint: Tint::default(),
+        })
     }
 
     /// Shows glass behind exactly these shapes, and nowhere else.
@@ -98,35 +124,52 @@ impl Glass {
         self.backdrop_window
     }
 
-    pub fn set_shapes(&mut self, shapes: &[GlassShape]) {
-        if shapes == self.shown.as_slice() {
+    pub fn set_shapes(&mut self, shapes: &[GlassShape], tint: Tint) {
+        if shapes == self.shown.as_slice() && tint == self.shown_tint {
             return;
         }
-        if self.try_set_shapes(shapes).is_ok() {
+        if self.try_set_shapes(shapes, tint).is_ok() {
             self.shown = shapes.to_vec();
+            self.shown_tint = tint;
         }
     }
 
-    fn try_set_shapes(&mut self, shapes: &[GlassShape]) -> Result<()> {
+    /// Shows no glass.
+    pub fn clear(&mut self) {
+        self.set_shapes(&[], self.shown_tint);
+    }
+
+    fn try_set_shapes(&mut self, shapes: &[GlassShape], tint: Tint) -> Result<()> {
+        if tint != self.shown_tint {
+            self.tint_brush.SetColor(windows::UI::Color { A: tint.a, R: tint.r, G: tint.g, B: tint.b })?;
+        }
+        let whole = Vector2 { x: 1.0, y: 1.0 };
         while self.panes.len() < shapes.len() {
-            let sprite = self.compositor.CreateSpriteVisual()?;
-            sprite.SetBrush(&self.backdrop)?;
+            let container = self.compositor.CreateContainerVisual()?;
             let outline = self.compositor.CreateRoundedRectangleGeometry()?;
-            sprite.SetClip(&self.compositor.CreateGeometricClipWithGeometry(&outline)?)?;
-            self.root.Children()?.InsertAtTop(&sprite)?;
-            self.panes.push(Pane { sprite, outline });
+            container.SetClip(&self.compositor.CreateGeometricClipWithGeometry(&outline)?)?;
+            let blur = self.compositor.CreateSpriteVisual()?;
+            blur.SetBrush(&self.backdrop)?;
+            blur.SetRelativeSizeAdjustment(whole)?;
+            let tint_layer = self.compositor.CreateSpriteVisual()?;
+            tint_layer.SetBrush(&self.tint_brush)?;
+            tint_layer.SetRelativeSizeAdjustment(whole)?;
+            container.Children()?.InsertAtTop(&blur)?;
+            container.Children()?.InsertAtTop(&tint_layer)?;
+            self.root.Children()?.InsertAtTop(&container)?;
+            self.panes.push(Pane { container, outline });
         }
         for (index, pane) in self.panes.iter().enumerate() {
             match shapes.get(index) {
                 Some(shape) => {
                     let size = Vector2 { x: shape.width, y: shape.height };
-                    pane.sprite.SetOffset(Vector3 { x: shape.x, y: shape.y, z: 0.0 })?;
-                    pane.sprite.SetSize(size)?;
+                    pane.container.SetOffset(Vector3 { x: shape.x, y: shape.y, z: 0.0 })?;
+                    pane.container.SetSize(size)?;
                     pane.outline.SetSize(size)?;
                     pane.outline.SetCornerRadius(Vector2 { x: shape.corner_radius, y: shape.corner_radius })?;
-                    pane.sprite.SetIsVisible(true)?;
+                    pane.container.SetIsVisible(true)?;
                 }
-                None => pane.sprite.SetIsVisible(false)?,
+                None => pane.container.SetIsVisible(false)?,
             }
         }
         Ok(())

@@ -58,7 +58,8 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
         app.settings_changed(&ctx, &previous);
     }
     let page = Rect::from_min_max(area.min, pos2(area.right(), ui.min_rect().bottom() + PADDING));
-    let shape = app.glass_shape(page, SHAPE_RADIUS, app.palette.hairline);
+    let outline = app.palette.outline(app.palette.hairline);
+    let shape = app.glass_shape(page, SHAPE_RADIUS, outline);
     ui.painter().set(background, shape);
     page.height()
 }

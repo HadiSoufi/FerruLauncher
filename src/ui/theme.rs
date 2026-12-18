@@ -129,6 +129,16 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The outline of every glass shape (the capsule, the results panel, the settings
+    /// page): `colour`, two points wide at 0.6 strength. egui blends edges in sRGB, so a
+    /// one-pixel line on a curve gives off less light, and unevenly, wherever it is split
+    /// across pixels, and from a distance its curves look stepped. Two pixels keep a
+    /// fully covered core at every angle; 0.6 strength gives the straight sides the
+    /// light a one-pixel line of `colour` would.
+    pub fn outline(&self, colour: Color32) -> egui::Stroke {
+        egui::Stroke::new(2.0, colour.gamma_multiply(0.6))
+    }
+
     /// `windows` is used when the appearance asks to match Windows. Without glass the
     /// tint is opaque, since nothing blurred lies behind it.
     /// `behind`: how bright the screen is where the window is about to appear. The tint

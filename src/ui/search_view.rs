@@ -59,7 +59,8 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
         status_line(app, &mut panel);
     }
     let panel_rect = Rect::from_min_max(pos2(area.left(), panel_top), pos2(area.right(), panel.min_rect().bottom() + PANEL_PADDING));
-    let shape = app.glass_shape(panel_rect, SHAPE_RADIUS, app.palette.hairline);
+    let outline = app.palette.outline(app.palette.hairline);
+    let shape = app.glass_shape(panel_rect, SHAPE_RADIUS, outline);
     ui.painter().set(background, shape);
     panel_rect.bottom() - area.top()
 }
@@ -132,8 +133,8 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
     let p = app.palette;
     let query_id = Id::unique("query");
     let focused = ui.memory(|m| m.has_focus(query_id));
-    let edge = if focused { p.accent.gamma_multiply(0.6) } else { p.hairline };
-    let shape = app.glass_shape(rect, SHAPE_RADIUS, edge);
+    let outline = p.outline(if focused { p.accent.gamma_multiply(0.6) } else { p.hairline });
+    let shape = app.glass_shape(rect, SHAPE_RADIUS, outline);
     ui.painter().add(shape);
     ui.painter().text(
         pos2(rect.left() + 24.0, rect.center().y),

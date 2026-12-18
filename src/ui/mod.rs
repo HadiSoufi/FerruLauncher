@@ -8,7 +8,7 @@ pub mod theme;
 use crate::{
     config::{Backdrop, Config, LaunchHistory, LaunchTarget},
     everything::{EverythingSearch, FileHit, SearchOutcome, SearchRequest},
-    glass::{Glass, GlassShape},
+    glass::{Glass, GlassShape, Tint},
     hotkey,
     icons::IconCache,
     ranking::{self, ResultKind},
@@ -316,7 +316,7 @@ impl LauncherApp {
         self.visible = false;
         // Otherwise the last shapes would show for a frame before the next ones are set.
         if let Some(glass) = &mut self.glass {
-            glass.set_shapes(&[]);
+            glass.clear();
         }
         if let Some(hwnd) = self.hwnd {
             window::clip_to_shapes(hwnd, &[]);
@@ -335,16 +335,23 @@ impl LauncherApp {
         }
     }
 
-    /// The fill and edge of a rounded shape, to paint; also puts glass behind it.
-    pub fn glass_shape(&mut self, rect: egui::Rect, corner_radius: f32, edge: egui::Color32) -> egui::Shape {
+    /// A shape with glass behind it: its tint, and `outline` inside its edge. egui does
+    /// not draw a shape's fill under an inside outline, so the tint is a separate shape
+    /// that reaches the edge. With glass, the glass window draws the tint, under the same
+    /// edge as the blur.
+    pub fn glass_shape(&mut self, rect: egui::Rect, corner_radius: f32, outline: egui::Stroke) -> egui::Shape {
         self.glass_shapes.push((rect, corner_radius));
-        egui::Shape::Rect(egui::epaint::RectShape::new(
-            rect,
-            egui::CornerRadius::same(corner_radius.round() as u8),
-            self.palette.tint,
-            egui::Stroke::new(1.0, edge),
-            egui::StrokeKind::Inside,
-        ))
+        let corners = egui::CornerRadius::same(corner_radius.round() as u8);
+        let outline = egui::Shape::Rect(egui::epaint::RectShape::stroke(rect, corners, outline, egui::StrokeKind::Inside));
+        if self.shows_glass() {
+            return outline;
+        }
+        let tint = egui::Shape::Rect(egui::epaint::RectShape::filled(rect, corners, self.palette.tint));
+        egui::Shape::Vec(vec![tint, outline])
+    }
+
+    fn shows_glass(&self) -> bool {
+        self.glass.is_some() && self.config.appearance.backdrop == Backdrop::Glass
     }
 
     /// Puts glass behind this frame's shapes and clips the window to them. Open menus
@@ -369,7 +376,8 @@ impl LauncherApp {
             } else {
                 Vec::new()
             };
-            glass.set_shapes(&glass_shapes);
+            let [r, g, b, a] = self.palette.tint.to_srgba_unmultiplied();
+            glass.set_shapes(&glass_shapes, Tint { r, g, b, a });
         }
 
         let menu_radius = ctx.global_style().visuals.menu_corner_radius.nw as f32;
