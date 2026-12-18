@@ -381,7 +381,8 @@ pub fn set_visible_without_activating(hwnd: HWND, visible: bool) {
 }
 
 /// Centres the window horizontally on the monitor under the mouse cursor, near the top.
-pub fn place_on_cursor_monitor(hwnd: HWND) {
+/// The window's top is `space_above` pixels higher, for content drawn above that line.
+pub fn place_on_cursor_monitor(hwnd: HWND, space_above: i32) {
     unsafe {
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
@@ -395,7 +396,7 @@ pub fn place_on_cursor_monitor(hwnd: HWND) {
         let _ = GetWindowRect(hwnd, &mut window);
         let window_width = window.right - window.left;
         let x = work.left + ((work.right - work.left) - window_width) / 2;
-        let y = work.top + ((work.bottom - work.top) as f32 * TOP_OFFSET_FRACTION) as i32;
+        let y = (work.top + ((work.bottom - work.top) as f32 * TOP_OFFSET_FRACTION) as i32 - space_above).max(work.top);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }

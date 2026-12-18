@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod answers;
+mod api_key;
 mod config;
 mod dismiss;
 mod event_log;
@@ -50,6 +52,7 @@ fn main() -> eframe::Result {
             .unwrap_or((100, 100)),
     });
     if test_mode.is_some() {
+        api_key::keep_in_memory_only(std::env::var("LAUNCHER_TEST_API_KEY").ok());
         let dir = value_of("--data-dir").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("launcher-test"));
         let _ = std::fs::create_dir_all(&dir);
         config::use_data_dir(dir);

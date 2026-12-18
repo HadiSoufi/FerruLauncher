@@ -107,6 +107,23 @@ fn parse(line: &str) -> Result<Command, String> {
                 _ => Err("move needs X Y in points".to_string()),
             }
         }
+        "scroll" => {
+            let mut numbers = rest.split_whitespace().map(str::parse::<f32>);
+            match (numbers.next(), numbers.next(), numbers.next()) {
+                (Some(Ok(x)), Some(Ok(y)), Some(Ok(down))) => Ok(Command::Input(vec![
+                    egui::Event::PointerMoved(pos2(x, y)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        // The content moves up as the page scrolls down.
+                        delta: egui::vec2(0.0, -down),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ])),
+                _ => Err("scroll needs X Y in points and how far down, in points".to_string()),
+            }
+        }
         "click-target" => {
             let mut numbers = rest.split_whitespace().map(str::parse::<i32>);
             match (numbers.next(), numbers.next()) {

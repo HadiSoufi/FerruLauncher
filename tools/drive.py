@@ -11,7 +11,7 @@ Usage:
 
 Steps (one quoted argument each):
   any control command   show | hide | query TEXT | type TEXT | key CHORD |
-                        click X Y | right-click X Y | move X Y | state | click-target X Y
+                        click X Y | right-click X Y | move X Y | scroll X Y DOWN | state | click-target X Y
                         (see src/test_control.rs)
   capture NAME          save the window's screen area (plus a margin) as OUT/NAME.png
   inspect               print the content window's region and extended styles
@@ -45,7 +45,7 @@ user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per-monitor v2: phy
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOW_WIDTH = 680
 MARGIN = 40
-TALLEST_WINDOW = 720
+TALLEST_WINDOW = 928  # 720 for the search view, plus 208 kept above it for the answer card
 
 DEFAULT_CONFIG = """
 [appearance]

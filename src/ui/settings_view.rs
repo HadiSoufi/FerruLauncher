@@ -1,7 +1,10 @@
 //! The settings page. Every change is saved and applied as soon as it is made.
 
 use super::{Action, LauncherApp, search_view::{SHAPE_RADIUS, elided}, theme, theme::glyph};
-use crate::config::{Backdrop, data_dir};
+use crate::{
+    answers::MODEL_NAME,
+    config::{Backdrop, data_dir},
+};
 use eframe::egui::{self, Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
 const PADDING: f32 = 16.0;
@@ -39,11 +42,12 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     ui.add_space(8.0);
 
     let previous = app.config.clone();
-    egui::ScrollArea::vertical().max_height(SCROLL_HEIGHT).auto_shrink([false, true]).show(&mut ui, |ui| {
+    let scrolled = egui::ScrollArea::vertical().max_height(SCROLL_HEIGHT).auto_shrink([false, true]).show(&mut ui, |ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
         appearance_section(app, ui);
         hotkeys_section(app, ui);
         search_section(app, ui);
+        answers_section(app, ui, actions);
         pinned_section(app, ui);
         ui.horizontal(|ui| {
             ui.add_space(4.0);
@@ -54,6 +58,7 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
             );
         });
     });
+    app.note_settings_scroll(scrolled.state.unclamped_offset().y);
     if app.config != previous {
         app.settings_changed(&ctx, &previous);
     }
@@ -181,6 +186,57 @@ fn search_section(app: &mut LauncherApp, ui: &mut Ui) {
         }
     });
     app.config.search = search;
+}
+
+fn answers_section(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let p = app.palette;
+    let mut answers = app.config.answers.clone();
+    let key_saved = app.api_key_saved;
+    let key_error = app.api_key_error.clone();
+    section(p, ui, "Answers from Claude", |ui| {
+        ui.checkbox(&mut answers.enabled, "Answer questions above the search box");
+        if !answers.enabled {
+            return;
+        }
+        ui.checkbox(&mut answers.ask_automatically, "Ask by itself when the search looks like a question (Tab always asks)");
+        if key_saved {
+            setting_row(ui, "Anthropic API key", |ui| {
+                // Right-to-left layout: listed last to first.
+                if ui.button("Remove").clicked() {
+                    actions.push(Action::RemoveApiKey);
+                }
+                ui.label(egui::RichText::new("Saved").color(p.text_muted));
+            });
+        } else {
+            let typed_id = Id::unique("typed-api-key");
+            let mut typed: String = ui.data_mut(|d| d.get_temp(typed_id).unwrap_or_default());
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut typed)
+                        .password(true)
+                        .hint_text("Paste an Anthropic API key")
+                        .desired_width(ui.available_width() - 70.0),
+                );
+                let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Save").clicked() || submitted) && !typed.trim().is_empty() {
+                    actions.push(Action::SaveApiKey(std::mem::take(&mut typed)));
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(typed_id, typed));
+        }
+        if let Some(reason) = key_error {
+            ui.label(egui::RichText::new(reason).color(p.warning));
+        }
+        ui.label(
+            egui::RichText::new(format!(
+                "{MODEL_NAME} through the Anthropic API. Create a key at platform.claude.com; it is kept in \
+                 Windows Credential Manager. Without one, ANTHROPIC_API_KEY or an `ant auth login` sign-in is used."
+            ))
+            .font(theme::text(12.0))
+            .color(p.text_faint),
+        );
+    });
+    app.config.answers = answers;
 }
 
 fn pinned_section(app: &mut LauncherApp, ui: &mut Ui) {

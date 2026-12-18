@@ -155,6 +155,22 @@ impl Default for Behaviour {
     }
 }
 
+/// Answers from Claude above the search box.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Answers {
+    pub enabled: bool,
+    /// Ask by itself once typing pauses on a query that looks like a question; Tab
+    /// asks about any query either way.
+    pub ask_automatically: bool,
+}
+
+impl Default for Answers {
+    fn default() -> Self {
+        Self { enabled: true, ask_automatically: true }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct Config {
@@ -162,6 +178,7 @@ pub struct Config {
     pub appearance: Appearance,
     pub search: Search,
     pub behaviour: Behaviour,
+    pub answers: Answers,
     pub pinned: Vec<PinnedItem>,
 }
 

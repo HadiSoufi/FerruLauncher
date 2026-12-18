@@ -6,6 +6,8 @@ mod settings_view;
 pub mod theme;
 
 use crate::{
+    answers::{self, AnswerEnd, Answers, Update as AnswerUpdate},
+    api_key,
     config::{Backdrop, Config, LaunchHistory, LaunchTarget},
     everything::{EverythingSearch, FileHit, SearchOutcome, SearchRequest},
     glass::{Glass, GlassShape, Tint},
@@ -20,11 +22,14 @@ use crate::{
 };
 use eframe::egui;
 use std::{
+    collections::HashMap,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 use windows::Win32::Foundation::HWND;
 
+/// Pause in typing after which a query that looks like a question is asked by itself.
+const ASK_AFTER_PAUSE: Duration = Duration::from_millis(450);
 /// The installed-apps list is re-read when the launcher is shown after this long.
 const APP_LIST_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 /// Everything is asked only once the query is at least this long.
@@ -85,6 +90,31 @@ pub enum Action {
     OpenSettings,
     CloseSettings,
     Hide,
+    /// Asks Claude about the query (Tab).
+    Ask,
+    CopyAnswer,
+    SaveApiKey(String),
+    RemoveApiKey,
+}
+
+/// Where the answer above the search box has got to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnswerState {
+    /// Asked; nothing has arrived yet.
+    Waiting,
+    Streaming,
+    Ended(AnswerEnd),
+}
+
+#[derive(Clone)]
+pub struct AnswerCard {
+    pub question: String,
+    /// The request its text comes from.
+    request_id: u64,
+    pub text: String,
+    pub state: AnswerState,
+    /// When the card was last clicked to copy the answer.
+    pub copied_at: Option<Instant>,
 }
 
 /// State of the file search for the query on screen.
@@ -152,6 +182,24 @@ pub struct LauncherApp {
     /// opacity depends on it.
     brightness_behind: Option<window::BrightnessBehind>,
 
+    answers: Answers,
+    /// The answer shown above the search box.
+    pub answer: Option<AnswerCard>,
+    /// Finished answers from this session, by question; shown again without asking.
+    answered: HashMap<String, AnswerCard>,
+    query_changed_at: Instant,
+    /// The last question found no credential, so questions are not asked by themselves
+    /// until a key is saved. Tab still asks, and shows what is missing.
+    no_key_found: bool,
+    /// Whether a key is saved in Credential Manager; read on showing and after changes.
+    pub api_key_saved: bool,
+    /// Why the last attempt to save a key failed.
+    pub api_key_error: Option<String>,
+    /// How far the settings page is scrolled, as of the last frame that drew it.
+    settings_scroll: f32,
+    /// The settings page scrolled during this frame (it eases toward a wheel's target).
+    settings_scrolling: bool,
+
     test_mode: Option<TestMode>,
     test_control: Option<TestControl>,
     pending_reply: Option<PendingReply>,
@@ -204,6 +252,15 @@ impl LauncherApp {
             apps_loaded_at: None,
             apps_incoming: None,
             everything: EverythingSearch::spawn(wake.clone()),
+            answers: Answers::spawn(test_mode.is_some(), wake.clone()),
+            answer: None,
+            answered: HashMap::new(),
+            query_changed_at: Instant::now(),
+            no_key_found: false,
+            api_key_saved: api_key::read().is_some(),
+            api_key_error: None,
+            settings_scroll: 0.0,
+            settings_scrolling: false,
             file_hits: Vec::new(),
             file_status: FileSearchStatus::Off,
             query_id: 0,
@@ -275,9 +332,9 @@ impl LauncherApp {
         if let Some(hwnd) = self.hwnd {
             match self.test_mode {
                 Some(test) => window::place_at(hwnd, test.position),
-                None => window::place_on_cursor_monitor(hwnd),
+                None => window::place_on_cursor_monitor(hwnd, (self.answer_space() * ctx.pixels_per_point()).round() as i32),
             }
-            let tallest = search_view::tallest_height(self.config.search.max_results) * ctx.pixels_per_point();
+            let tallest = (self.answer_space() + search_view::tallest_height(self.config.search.max_results)) * ctx.pixels_per_point();
             self.brightness_behind = window::brightness_behind(hwnd, tallest.ceil() as i32);
         }
         self.refresh_palette(ctx);
@@ -304,11 +361,14 @@ impl LauncherApp {
         self.focus_query_next_frame = true;
         self.pointer_at_show = None;
         self.pointer_moved_since_shown = false;
+        self.api_key_saved = api_key::read().is_some();
     }
 
     fn hide(&mut self, ctx: &egui::Context, reason: &str) {
         event_log::write(format_args!("hidden: {reason}"));
         dismiss::stop_watching();
+        self.answers.stop();
+        self.answer = None;
         match self.hwnd {
             Some(hwnd) => window::set_visible_without_activating(hwnd, false),
             None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
@@ -432,12 +492,84 @@ impl LauncherApp {
             self.rebuild_results();
         }
         self.icons.receive(ctx);
+        for update in self.answers.updates.try_iter() {
+            match update {
+                AnswerUpdate::Text { id, text } => {
+                    if let Some(card) = self.answer.as_mut().filter(|c| c.request_id == id) {
+                        card.text.push_str(&text);
+                        card.state = AnswerState::Streaming;
+                    }
+                }
+                AnswerUpdate::Finished { id, end } => {
+                    let Some(card) = self.answer.as_mut().filter(|c| c.request_id == id) else { continue };
+                    if end == AnswerEnd::NoKey {
+                        self.no_key_found = true;
+                    }
+                    let keep = matches!(end, AnswerEnd::Complete | AnswerEnd::CutOff | AnswerEnd::Declined);
+                    card.state = AnswerState::Ended(end);
+                    if keep {
+                        self.answered.insert(card.question.clone(), card.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Room above the search box for the answer card, in points; kept whether or not an
+    /// answer is showing, so the search box stays where it is when one appears.
+    pub fn answer_space(&self) -> f32 {
+        if self.config.answers.enabled { search_view::ANSWER_SPACE } else { 0.0 }
+    }
+
+    /// Whether the query will be asked by itself once typing pauses.
+    fn question_waiting_for_pause(&self) -> bool {
+        let settings = &self.config.answers;
+        self.visible
+            && self.view == View::Search
+            && settings.enabled
+            && settings.ask_automatically
+            && !self.no_key_found
+            && self.answer.is_none()
+            && answers::looks_like_question(&self.query)
+    }
+
+    fn ask_once_typing_pauses(&mut self, ctx: &egui::Context) {
+        if !self.question_waiting_for_pause() {
+            return;
+        }
+        let waited = self.query_changed_at.elapsed();
+        if waited >= ASK_AFTER_PAUSE {
+            self.ask();
+        } else {
+            ctx.request_repaint_after(ASK_AFTER_PAUSE - waited);
+        }
+    }
+
+    fn ask(&mut self) {
+        let question = self.query.trim().to_string();
+        if question.is_empty() || !self.config.answers.enabled {
+            return;
+        }
+        let request_id = self.answers.ask(&question);
+        self.answer = Some(AnswerCard { question, request_id, text: String::new(), state: AnswerState::Waiting, copied_at: None });
     }
 
     /// Re-ranks apps for the current query and asks Everything for files.
     fn on_query_changed(&mut self) {
         self.results_query = self.query.clone();
         self.selected = 0;
+        self.query_changed_at = Instant::now();
+        let question = self.query.trim().to_string();
+        if let Some(card) = &self.answer {
+            if card.question != question {
+                if !matches!(card.state, AnswerState::Ended(_)) {
+                    self.answers.stop();
+                }
+                self.answer = self.answered.get(&question).cloned();
+            }
+        } else {
+            self.answer = self.answered.get(&question).cloned();
+        }
         let query = self.query.trim();
         let search = &self.config.search;
         if search.everything_enabled && query.chars().count() >= MIN_FILE_QUERY_CHARS {
@@ -604,6 +736,36 @@ impl LauncherApp {
                 self.focus_query_next_frame = true;
             }
             Action::Hide => self.hide(ctx, "Escape"),
+            Action::Ask => {
+                // A failed answer is asked again; one that arrived or is arriving is kept.
+                let question = self.query.trim();
+                let kept = self.answer.as_ref().is_some_and(|a| {
+                    a.question == question && !matches!(a.state, AnswerState::Ended(AnswerEnd::Failed(_) | AnswerEnd::NoKey))
+                });
+                if !kept {
+                    self.ask();
+                }
+            }
+            Action::CopyAnswer => {
+                if let Some(card) = &mut self.answer {
+                    ctx.copy_text(card.text.trim().to_string());
+                    card.copied_at = Some(Instant::now());
+                }
+            }
+            Action::SaveApiKey(key) => match api_key::save(key.trim()) {
+                Ok(()) => {
+                    self.api_key_saved = api_key::read().is_some();
+                    self.api_key_error = None;
+                    self.no_key_found = false;
+                    self.answers.key_changed();
+                }
+                Err(reason) => self.api_key_error = Some(reason),
+            },
+            Action::RemoveApiKey => {
+                api_key::remove();
+                self.api_key_saved = api_key::read().is_some();
+                self.answers.key_changed();
+            }
         }
     }
 
@@ -758,13 +920,23 @@ impl LauncherApp {
         }
     }
 
-    /// Nothing is still on its way: apps listed, files searched, icons loaded, and the
-    /// window at the size and visibility asked for.
+    pub fn note_settings_scroll(&mut self, offset: f32) {
+        self.settings_scrolling = offset != self.settings_scroll;
+        self.settings_scroll = offset;
+    }
+
+    /// Nothing is still on its way: apps listed, files searched, icons loaded, answers
+    /// arrived, the settings page done scrolling, and the window at the size and
+    /// visibility asked for.
     fn is_settled(&self, ctx: &egui::Context) -> bool {
-        let background_done = self.apps_incoming.is_none()
+        let background_done = self.query == self.results_query
+            && !self.settings_scrolling
+            && self.apps_incoming.is_none()
             && self.apps_loaded_at.is_some()
             && !matches!(self.file_status, FileSearchStatus::Searching)
-            && !self.icons.loading();
+            && !self.icons.loading()
+            && self.answer.as_ref().is_none_or(|a| matches!(a.state, AnswerState::Ended(_)))
+            && !self.question_waiting_for_pause();
         let window_matches = self.hwnd.is_none_or(|hwnd| {
             let visible = window::is_visible(hwnd);
             let height_points = window::screen_rect(hwnd).3 as f32 / ctx.pixels_per_point();
@@ -824,8 +996,23 @@ impl LauncherApp {
             Some(b) => format!("{:.0}..{:.0}", b.darkest, b.brightest),
             None => "unknown".into(),
         };
+        let answer = match &self.answer {
+            None => "none".to_string(),
+            Some(card) => {
+                let state = match &card.state {
+                    AnswerState::Waiting => "waiting".to_string(),
+                    AnswerState::Streaming => "arriving".to_string(),
+                    AnswerState::Ended(AnswerEnd::Complete) => "complete".to_string(),
+                    AnswerState::Ended(AnswerEnd::CutOff) => "cut-off".to_string(),
+                    AnswerState::Ended(AnswerEnd::Declined) => "declined".to_string(),
+                    AnswerState::Ended(AnswerEnd::NoKey) => "no-key".to_string(),
+                    AnswerState::Ended(AnswerEnd::Failed(reason)) => format!("failed({reason})"),
+                };
+                format!("{state} answer_to={:?} answer_text={:?}", card.question, card.text)
+            }
+        };
         format!(
-            "visible={} view={view} query={:?} results={} pinned={} selected={} file_search={file_search} \
+            "visible={} view={view} query={:?} results={} pinned={} selected={} file_search={file_search} answer={answer} \
              theme={} brightness_behind={behind} tint_opacity={:.2} \
              window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
             if self.visible { "yes" } else { "no" },
@@ -867,6 +1054,7 @@ impl eframe::App for LauncherApp {
         if self.query != self.results_query {
             self.on_query_changed();
         }
+        self.ask_once_typing_pauses(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -893,17 +1081,24 @@ impl LauncherApp {
 
         self.glass_shapes.clear();
         let mut actions = Vec::new();
+        self.settings_scrolling = false;
         let content_area = ui.max_rect().shrink(EDGE_MARGIN);
-        let content_height = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(content_area), |ui| match self.view {
+        let answer_space = self.answer_space();
+        let view_area = content_area.with_min_y(content_area.top() + answer_space);
+        let answer_area = content_area.with_max_y(view_area.top());
+        let view_height = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(view_area), |ui| match self.view {
                 View::Search => search_view::draw(self, ui, &mut actions),
                 View::Settings => settings_view::draw(self, ui, &mut actions),
             })
             .inner;
+        if self.view == View::Search {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(answer_area), |ui| search_view::answer_card(self, ui, &mut actions));
+        }
         self.update_window_shape(&ctx);
         for action in actions {
             self.apply(&ctx, action);
         }
-        self.fit_height(&ctx, content_height + 2.0 * EDGE_MARGIN);
+        self.fit_height(&ctx, answer_space + view_height + 2.0 * EDGE_MARGIN);
     }
 }

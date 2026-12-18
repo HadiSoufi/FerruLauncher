@@ -1,13 +1,17 @@
-//! The search capsule, and below it a separate rounded panel holding the pinned
-//! tiles (while the query is empty) or the results list.
+//! The search capsule, below it a separate rounded panel holding the pinned tiles
+//! (while the query is empty) or the results list, and above it the answer card.
 
-use super::{Action, FileSearchStatus, LauncherApp, ResultItem, theme, theme::glyph};
-use crate::{config::LaunchTarget, ranking::ResultKind};
+use super::{Action, AnswerCard, AnswerState, FileSearchStatus, LauncherApp, ResultItem, theme, theme::glyph};
+use crate::{
+    answers::{AnswerEnd, MODEL_NAME},
+    config::LaunchTarget,
+    ranking::ResultKind,
+};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect,
     Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, text::LayoutJob, vec2,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 const CAPSULE_HEIGHT: f32 = 52.0;
 /// Radius of the capsule's ends, and of the panel's and settings page's corners.
@@ -22,6 +26,16 @@ const ROW_ICON: f32 = 30.0;
 const TILE_SIZE: egui::Vec2 = egui::Vec2::new(86.0, 88.0);
 const TILE_ICON: f32 = 38.0;
 const TILE_GAP: f32 = 6.0;
+/// Tallest the answer card grows; a longer answer scrolls inside it.
+const ANSWER_MAX_HEIGHT: f32 = 200.0;
+/// Room kept above the capsule for the answer card and the gap beneath it.
+pub const ANSWER_SPACE: f32 = ANSWER_MAX_HEIGHT + GAP;
+/// Inside the answer card: clears its rounded corners at the sides.
+const ANSWER_PADDING: egui::Vec2 = egui::Vec2::new(22.0, 12.0);
+/// The model's name above the answer.
+const ANSWER_LABEL_HEIGHT: f32 = 18.0;
+/// How long the card says "Copied" after it is clicked.
+const COPIED_NOTICE: Duration = Duration::from_millis(1500);
 
 /// At least the height of the search view with `max_results` results, in points
 /// (each row with its spacing, plus the status line under the list, are rounded up).
@@ -68,9 +82,11 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
 fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let query_empty = app.query.trim().is_empty();
     let item_count = if query_empty { app.config.pinned.len() } else { app.results.len() };
-    let (next, previous, open, reveal, admin, pin, settings, escape) = ctx.input_mut(|i| {
+    let (next, previous, open, reveal, admin, pin, settings, escape, ask) = ctx.input_mut(|i| {
+        // Tab asks Claude about a typed query, and moves between pinned tiles otherwise.
+        let ask = !query_empty && i.consume_key(Modifiers::NONE, Key::Tab);
         let next = i.consume_key(Modifiers::NONE, Key::ArrowDown)
-            || i.consume_key(Modifiers::NONE, Key::Tab)
+            || (query_empty && i.consume_key(Modifiers::NONE, Key::Tab))
             || (query_empty && i.consume_key(Modifiers::NONE, Key::ArrowRight));
         let previous = i.consume_key(Modifiers::NONE, Key::ArrowUp)
             || i.consume_key(Modifiers::SHIFT, Key::Tab)
@@ -81,8 +97,11 @@ fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Act
         let pin = i.consume_key(Modifiers::CTRL, Key::P);
         let settings = i.consume_key(Modifiers::CTRL, Key::Comma);
         let escape = i.consume_key(Modifiers::NONE, Key::Escape);
-        (next, previous, open, reveal, admin, pin, settings, escape)
+        (next, previous, open, reveal, admin, pin, settings, escape, ask)
     });
+    if ask {
+        actions.push(Action::Ask);
+    }
 
     if item_count > 0 {
         if next {
@@ -162,7 +181,9 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
         .text_color(p.text)
         .hint_text(egui::RichText::new("Search apps and files").color(p.text_faint).font(theme::text(19.0)))
         .align(Align2::LEFT_CENTER)
-        .desired_width(text_rect.width());
+        .desired_width(text_rect.width())
+        // Keeps focus on Tab, which `handle_keys` takes before the field sees it.
+        .lock_focus(true);
     let response = ui.put(text_rect, edit);
     if app.focus_query_next_frame {
         response.request_focus();
@@ -361,5 +382,70 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 });
             }
         });
+    }
+}
+
+/// Draws the answer card at the bottom of the space above the capsule, as tall as its
+/// text up to `ANSWER_MAX_HEIGHT`.
+pub fn answer_card(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let Some(card) = app.answer.clone() else { return };
+    let p = app.palette;
+    let area = ui.max_rect();
+    let (body, colour) = answer_body(&card, p);
+    let galley = ui.painter().layout(body, theme::text(14.0), colour, area.width() - 2.0 * ANSWER_PADDING.x);
+    let content_height = ANSWER_LABEL_HEIGHT + galley.size().y;
+    let height = (content_height + 2.0 * ANSWER_PADDING.y).clamp(CAPSULE_HEIGHT, ANSWER_MAX_HEIGHT);
+    let rect = Rect::from_min_max(pos2(area.left(), area.bottom() - GAP - height), pos2(area.right(), area.bottom() - GAP));
+    let shape = app.glass_shape(rect, SHAPE_RADIUS, p.outline(p.hairline));
+    ui.painter().add(shape);
+
+    let has_text = !card.text.trim().is_empty();
+    let response = ui.interact(rect, Id::unique("answer-card"), if has_text { Sense::click() } else { Sense::hover() });
+    let inner = rect.shrink2(ANSWER_PADDING);
+    ui.painter().text(inner.left_top(), Align2::LEFT_TOP, MODEL_NAME, theme::semibold(11.0), p.text_faint);
+    let copied_for = card.copied_at.map(|t| t.elapsed()).filter(|e| *e < COPIED_NOTICE);
+    let hint = match copied_for {
+        Some(_) => "Copied",
+        None if has_text && response.hovered() => "Click to copy",
+        None => "",
+    };
+    ui.painter().text(inner.right_top(), Align2::RIGHT_TOP, hint, theme::text(11.0), p.text_faint);
+    if let Some(elapsed) = copied_for {
+        ui.ctx().request_repaint_after(COPIED_NOTICE - elapsed);
+    }
+
+    let body_rect = inner.with_min_y(inner.top() + ANSWER_LABEL_HEIGHT);
+    if galley.size().y <= body_rect.height() + 0.5 {
+        ui.painter().galley(body_rect.min, galley, colour);
+    } else {
+        let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)));
+        egui::ScrollArea::vertical().id_salt("answer-scroll").max_height(body_rect.height()).show(&mut body_ui, |ui| {
+            let (at, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            ui.painter().galley(at.min, galley, colour);
+        });
+    }
+    if has_text && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        actions.push(Action::CopyAnswer);
+    }
+}
+
+/// What the answer card says, and in which colour.
+fn answer_body(card: &AnswerCard, p: theme::Palette) -> (String, Color32) {
+    let text = card.text.trim();
+    match &card.state {
+        AnswerState::Waiting => ("Asking\u{2026}".into(), p.text_faint),
+        AnswerState::Streaming => (text.into(), p.text),
+        AnswerState::Ended(AnswerEnd::Complete) if text.is_empty() => ("No answer came back.".into(), p.text_muted),
+        AnswerState::Ended(AnswerEnd::Complete) => (text.into(), p.text),
+        AnswerState::Ended(AnswerEnd::CutOff) => (format!("{text}\u{2026}"), p.text),
+        AnswerState::Ended(AnswerEnd::Declined) if text.is_empty() => ("Claude declined to answer this.".into(), p.text_muted),
+        AnswerState::Ended(AnswerEnd::Declined) => (format!("{text}\n(Claude stopped answering this.)"), p.text),
+        AnswerState::Ended(AnswerEnd::NoKey) => {
+            ("Add an Anthropic API key in Settings (Ctrl+,) to get answers here.".into(), p.text_muted)
+        }
+        AnswerState::Ended(AnswerEnd::Failed(reason)) => (reason.clone(), p.warning),
     }
 }
