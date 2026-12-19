@@ -180,6 +180,7 @@ fn watch_for_tap(vk: u16, down: bool, held_back: bool) -> Option<LRESULT> {
                 }
                 signal::request_toggle(ToggleSource::ShortcutTap);
                 let kept = match key {
+                    _ if held_back => "; Windows never saw it",
                     Modifier::Win => "; Start kept shut",
                     Modifier::Alt => "; menu bar kept shut",
                     _ => "",

@@ -37,10 +37,10 @@ static LAUNCHER_HAS_BEEN_IN_FRONT: AtomicBool = AtomicBool::new(false);
 static SHOWING: AtomicBool = AtomicBool::new(false);
 /// GetTickCount64 when watching stopped.
 static HIDDEN_AT_TICK: AtomicU64 = AtomicU64::new(0);
-/// After hiding, the window in front is logged as it changes, for this long. It is polled:
-/// Windows Search coming to the front raises no foreground event.
-const AFTER_HIDING_LOG_WINDOW_MS: u64 = 1000;
-const AFTER_HIDING_POLL_MS: u32 = 25;
+/// After showing and after hiding, the window in front is logged as it changes, for this
+/// long. It is polled: Windows Search coming to the front raises no foreground event.
+const FRONT_LOG_WINDOW_MS: u64 = 1000;
+const FRONT_POLL_MS: u32 = 25;
 
 fn is_launcher_window(hwnd: HWND) -> bool {
     let value = hwnd.0 as isize;
@@ -137,8 +137,16 @@ pub fn spawn(launcher: HWND, glass: Option<HWND>) {
             WATCH_THREAD.register_current();
             let mut mouse: Option<HHOOK> = None;
             let mut foreground: Option<HWINEVENTHOOK> = None;
-            let mut after_hiding_poll: Option<usize> = None;
-            let mut front_after_hiding = HWND::default();
+            let mut front_poll: Option<usize> = None;
+            let mut last_front = HWND::default();
+            let start_front_poll = |poll: &mut Option<usize>, last: &mut HWND| {
+                if let Some(timer) = poll.take() {
+                    let _ = KillTimer(None, timer);
+                }
+                *last = GetForegroundWindow();
+                let timer = SetTimer(None, 0, FRONT_POLL_MS, None);
+                *poll = (timer != 0).then_some(timer);
+            };
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 match msg.message {
                     START_WATCHING_MESSAGE => {
@@ -161,6 +169,7 @@ pub fn spawn(launcher: HWND, glass: Option<HWND>) {
                         if is_launcher_window(GetForegroundWindow()) {
                             LAUNCHER_HAS_BEEN_IN_FRONT.store(true, Ordering::Relaxed);
                         }
+                        start_front_poll(&mut front_poll, &mut last_front);
                     }
                     RECHECK_FRONT_WINDOW_MESSAGE => {
                         if foreground.is_some() && SHOWING.load(Ordering::Relaxed) {
@@ -174,26 +183,26 @@ pub fn spawn(launcher: HWND, glass: Option<HWND>) {
                         if let Some(hook) = foreground.take() {
                             let _ = UnhookWinEvent(hook);
                         }
-                        if let Some(timer) = after_hiding_poll.take() {
-                            let _ = KillTimer(None, timer);
-                        }
-                        front_after_hiding = GetForegroundWindow();
-                        let timer = SetTimer(None, 0, AFTER_HIDING_POLL_MS, None);
-                        after_hiding_poll = (timer != 0).then_some(timer);
+                        start_front_poll(&mut front_poll, &mut last_front);
                     }
                     WM_TIMER => {
-                        let since_hiding = GetTickCount64().saturating_sub(HIDDEN_AT_TICK.load(Ordering::Relaxed));
-                        if SHOWING.load(Ordering::Relaxed) || since_hiding > AFTER_HIDING_LOG_WINDOW_MS {
+                        let (since, after) = if SHOWING.load(Ordering::Relaxed) {
+                            (SHOWN_AT_TICK.load(Ordering::Relaxed), "showing")
+                        } else {
+                            (HIDDEN_AT_TICK.load(Ordering::Relaxed), "hiding")
+                        };
+                        let elapsed = GetTickCount64().saturating_sub(since);
+                        if elapsed > FRONT_LOG_WINDOW_MS {
                             let _ = KillTimer(None, msg.wParam.0);
-                            after_hiding_poll = None;
+                            front_poll = None;
                         } else {
                             let front = GetForegroundWindow();
-                            if front != front_after_hiding {
+                            if front != last_front {
                                 event_log::write(format_args!(
-                                    "after hiding: {} in front, {since_hiding} ms later",
+                                    "after {after}: {} in front, {elapsed} ms later",
                                     event_log::describe_window(front)
                                 ));
-                                front_after_hiding = front;
+                                last_front = front;
                             }
                         }
                     }
