@@ -150,7 +150,8 @@ fn key_events(chord: &str) -> Result<Vec<egui::Event>, String> {
     let mut key = None;
     for part in chord.split('+') {
         match part {
-            "ctrl" => modifiers = modifiers | Modifiers::CTRL,
+            // egui-winit sets `command` with Ctrl on Windows; text fields read it.
+            "ctrl" => modifiers = modifiers | Modifiers::CTRL | Modifiers::COMMAND,
             "shift" => modifiers = modifiers | Modifiers::SHIFT,
             "alt" => modifiers = modifiers | Modifiers::ALT,
             "comma" => key = Some(Key::Comma),

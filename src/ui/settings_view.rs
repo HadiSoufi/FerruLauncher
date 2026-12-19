@@ -132,7 +132,7 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
                 Page::Appearance => appearance_page(app, ui),
                 Page::Search => search_page(app, ui),
                 Page::Answers => answers_page(app, ui, actions),
-                Page::Pinned => pinned_page(app, ui),
+                Page::Pinned => pinned_page(app, ui, actions),
             }
         });
     app.note_settings_scroll(scrolled.state.unclamped_offset().y);
@@ -365,15 +365,16 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
-fn pinned_page(app: &mut LauncherApp, ui: &mut Ui) {
+fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = app.palette;
+    pin_search(app, ui, actions);
     let pins = app.config.pinned.clone();
     let mut new_order = pins.clone();
     let mut changed = false;
     let icons: Vec<Option<TextureId>> = pins.iter().map(|pin| app.icons.get(&pin.target).map(|t| t.id())).collect();
     card(ui, p, |rows| {
         if pins.is_empty() {
-            rows.row("No pinned items", Some("Select a result and press Ctrl+P to pin it."), |_| {});
+            rows.row("No pinned items", Some("Search above, or select a search result and press Ctrl+P."), |_| {});
         }
         for (index, pin) in pins.iter().enumerate() {
             rows.item(icons[index], &pin.name, |ui| {
@@ -403,8 +404,73 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui) {
     }
 }
 
+/// A search box for apps, games, files and folders to pin, with its results under it.
+/// Enter pins the first result.
+fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    const FIELD_HEIGHT: f32 = 40.0;
+    let p = app.palette;
+    let (icons, config) = (&mut app.icons, &app.config);
+    let results: Vec<_> = app
+        .pin_search_results
+        .iter()
+        .map(|item| (item.clone(), icons.get(&item.target).map(|t| t.id()), config.is_pinned(&item.target)))
+        .collect();
+    let searching = !app.pin_search.trim().is_empty();
+    card(ui, p, |rows| {
+        let ui = &mut *rows.ui;
+        let (field_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_HEIGHT), Sense::hover());
+        let glyph_at = pos2(field_rect.left() + ROW_PADDING.x + 7.0, field_rect.center().y);
+        ui.painter().text(glyph_at, Align2::CENTER_CENTER, glyph::SEARCH, theme::icon(14.0), p.text_muted);
+        let text_rect = field_rect.with_min_x(field_rect.left() + ROW_PADDING.x + 26.0).with_max_x(field_rect.right() - ROW_PADDING.x);
+        let field = ui.put(
+            text_rect,
+            egui::TextEdit::singleline(&mut app.pin_search)
+                .id(Id::unique("pin-search"))
+                .frame(egui::Frame::NONE)
+                .font(theme::text(14.0))
+                .text_color(p.text)
+                .hint_text(egui::RichText::new("Search for an app, game, file or folder to pin").color(p.text_faint))
+                .align(Align2::LEFT_CENTER)
+                .desired_width(text_rect.width()),
+        );
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if let Some((item, _, false)) = results.first() {
+                actions.push(Action::TogglePin { name: item.title.clone(), target: item.target.clone() });
+            }
+            field.request_focus();
+        }
+        rows.count = 1;
+        for (item, icon, pinned) in &results {
+            rows.row_with_icon(Some(*icon), &item.title, Some(&item.subtitle), None, |ui| {
+                if *pinned {
+                    ui.add_enabled(false, egui::Button::new("Pinned"));
+                } else if ui.button("Pin").clicked() {
+                    actions.push(Action::TogglePin { name: item.title.clone(), target: item.target.clone() });
+                }
+            });
+        }
+        if searching && results.is_empty() {
+            rows.row("No matches", None, |_| {});
+        }
+    });
+}
+
+/// `path` shortened to fit `width`: its drive, "…", and as many of the folders nearest
+/// its end as fit. Text that is not a path, or fits, comes back as it is.
+fn fit_path(ui: &Ui, path: &str, font: egui::FontId, width: f32) -> String {
+    let fits = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x <= width;
+    let parts: Vec<&str> = path.split('\\').collect();
+    if parts.len() < 3 || fits(path) {
+        return path.to_owned();
+    }
+    let shortened = |kept_at_end: usize| format!("{}\\…\\{}", parts[0], parts[parts.len() - kept_at_end..].join("\\"));
+    (1..parts.len() - 1).rev().map(shortened).find(|candidate| fits(candidate)).unwrap_or_else(|| shortened(1))
+}
+
 /// A raised card of setting rows, divided by hairlines.
 fn card(ui: &mut Ui, p: theme::Palette, rows: impl FnOnce(&mut Rows)) {
+    // Cards on one page share a scope id, so each gets the id of its place on the page.
+    let id = ui.next_auto_id();
     egui::Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0, p.hairline))
@@ -412,13 +478,16 @@ fn card(ui: &mut Ui, p: theme::Palette, rows: impl FnOnce(&mut Rows)) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            rows(&mut Rows { ui, p, count: 0, enabled: true });
+            rows(&mut Rows { ui, p, id, count: 0, enabled: true });
         });
 }
 
 struct Rows<'a> {
     ui: &'a mut Ui,
     p: theme::Palette,
+    /// The card's; rows remember their control's width under it.
+    id: Id,
+    /// Rows so far, the divider before this one counted.
     count: usize,
     /// Rows added from here on can be changed; set false for settings that depend on
     /// one above them being on.
@@ -458,14 +527,27 @@ impl Rows<'_> {
         let width = ui.available_width();
         // The control is laid out after the text, so the text wraps to the width the
         // control took last frame.
-        let control_width_id = ui.scope_id().with(("row control width", title));
+        let control_width_id = self.id.with(("row control width", self.count));
         let control_width: f32 = ui.data(|d| d.get_temp(control_width_id)).unwrap_or(120.0);
         let icon_width = if icon.is_some() { ICON_SIZE + 12.0 } else { 0.0 };
         let text_width = (width - 2.0 * ROW_PADDING.x - icon_width - control_width - ROW_GAP).max(60.0);
         let fade = |colour: Color32| if enabled { colour } else { colour.gamma_multiply(0.45) };
         let title_text = ui.painter().layout(title.to_owned(), theme::text(14.0), fade(p.text), text_width);
-        let description_text =
-            description.map(|d| ui.painter().layout(d.to_owned(), theme::text(12.0), fade(p.text_muted), text_width));
+        // An item's description is where it is, kept to one line.
+        let description_text = description.map(|d| match icon {
+            Some(_) => {
+                let mut job = egui::text::LayoutJob::simple(
+                    fit_path(ui, d, theme::text(12.0), text_width),
+                    theme::text(12.0),
+                    fade(p.text_muted),
+                    text_width,
+                );
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                ui.painter().layout_job(job)
+            }
+            None => ui.painter().layout(d.to_owned(), theme::text(12.0), fade(p.text_muted), text_width),
+        });
         let warning_text = warning.map(|w| ui.painter().layout(w.to_owned(), theme::text(12.0), fade(p.warning), text_width));
         let text_height = title_text.size().y
             + description_text.as_ref().map_or(0.0, |d| 1.0 + d.size().y)
@@ -544,7 +626,6 @@ impl Rows<'_> {
     }
 }
 
-/// An on/off switch.
 /// The launch shortcut as key caps, in a button that records a new one; while
 /// recording it asks for the shortcut instead.
 fn shortcut_button(ui: &mut Ui, p: theme::Palette, shortcut: Shortcut, recording: bool) -> egui::Response {
@@ -581,6 +662,7 @@ fn shortcut_button(ui: &mut Ui, p: theme::Palette, shortcut: Shortcut, recording
     response
 }
 
+/// An on/off switch.
 fn toggle(ui: &mut Ui, p: theme::Palette, on: &mut bool) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(40.0, 20.0), Sense::click());
     if response.clicked() {

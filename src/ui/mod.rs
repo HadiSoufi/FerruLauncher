@@ -38,6 +38,8 @@ const APP_LIST_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const MIN_FILE_QUERY_CHARS: usize = 2;
 /// File results with the same name, beyond this many, are left out.
 const MAX_FILES_WITH_SAME_NAME: usize = 2;
+/// Results listed under the Pinned settings page's search box.
+const PIN_SEARCH_RESULTS: usize = 6;
 /// After showing, keep trying to take focus for this long.
 pub const FOCUS_ATTEMPT_WINDOW: Duration = Duration::from_millis(600);
 /// Time between attempts to take focus.
@@ -272,6 +274,17 @@ pub struct LauncherApp {
     pub api_key_saved: bool,
     /// Why the last attempt to save a key failed.
     pub api_key_error: Option<String>,
+    /// What is typed in the Pinned settings page's search box.
+    pub pin_search: String,
+    /// The `pin_search` that `pin_search_results` are for.
+    pin_search_done_for: String,
+    pub pin_search_results: Vec<ResultItem>,
+    pin_file_hits: Vec<FileHit>,
+    /// The Everything search for `pin_search`, and whether its answer is still to come.
+    pin_file_search_id: u64,
+    pin_file_search_pending: bool,
+    /// The last id given to an Everything search, by either search box.
+    last_search_id: u64,
     /// The next shortcut pressed becomes the launch shortcut (`hotkey::start_recording`).
     pub recording_shortcut: bool,
     /// Why the last shortcut recorded was not used.
@@ -287,6 +300,8 @@ pub struct LauncherApp {
     test_mode: Option<TestMode>,
     test_control: Option<TestControl>,
     pending_reply: Option<PendingReply>,
+    /// `unsettled_reasons` at the end of the last frame drawn while a command waited.
+    waiting_for: Vec<&'static str>,
     frame_number: u64,
 }
 
@@ -345,6 +360,13 @@ impl LauncherApp {
             api_key_saved: api_key::read().is_some(),
             api_key_error: None,
             recording_shortcut: false,
+            pin_search: String::new(),
+            pin_search_done_for: String::new(),
+            pin_search_results: Vec::new(),
+            pin_file_hits: Vec::new(),
+            pin_file_search_id: 0,
+            pin_file_search_pending: false,
+            last_search_id: 0,
             recorded_shortcut_problem: None,
             window_shift: None,
             settings_scroll: 0.0,
@@ -374,6 +396,7 @@ impl LauncherApp {
             test_mode,
             test_control,
             pending_reply: None,
+            waiting_for: Vec::new(),
             frame_number: 0,
             config,
         };
@@ -410,6 +433,7 @@ impl LauncherApp {
         ));
         self.query = self.first_query.take().unwrap_or_default();
         self.results_query = String::from("\u{0}"); // forces a recompute
+        self.pin_search.clear();
         self.selected = 0;
         self.view = View::Search;
         if self.config.appearance.match_windows {
@@ -571,8 +595,19 @@ impl LauncherApp {
             }
         }
         let mut file_results_changed = false;
+        let mut pin_file_results_changed = false;
         for outcome in self.everything.outcomes.try_iter() {
             match outcome {
+                SearchOutcome::Hits { query_id, hits } if query_id == self.pin_file_search_id => {
+                    self.pin_file_hits = hits;
+                    self.pin_file_search_pending = false;
+                    pin_file_results_changed = true;
+                }
+                SearchOutcome::Unavailable { query_id, .. } if query_id == self.pin_file_search_id => {
+                    self.pin_file_hits.clear();
+                    self.pin_file_search_pending = false;
+                    pin_file_results_changed = true;
+                }
                 SearchOutcome::Hits { query_id, hits } if query_id == self.query_id => {
                     self.file_hits = hits;
                     self.file_status = FileSearchStatus::Done;
@@ -588,6 +623,9 @@ impl LauncherApp {
         }
         if file_results_changed {
             self.rebuild_results();
+        }
+        if pin_file_results_changed {
+            self.rebuild_pin_search_results();
         }
         self.icons.receive(ctx);
         for update in self.answers.updates.try_iter() {
@@ -684,38 +722,88 @@ impl LauncherApp {
         } else {
             self.answer = self.answered.get(&question).cloned();
         }
-        let query = self.query.trim();
-        let search = &self.config.search;
-        if search.everything_enabled && query.chars().count() >= MIN_FILE_QUERY_CHARS {
-            self.query_id += 1;
-            self.everything.search(SearchRequest {
-                query_id: self.query_id,
-                text: query.to_string(),
-                excluded_paths: search.excluded_paths.clone(),
-                instance: search.everything_instance.clone(),
-            });
-            self.file_status = FileSearchStatus::Searching;
-        } else {
-            self.query_id += 1;
-            self.file_hits.clear();
-            self.file_status = FileSearchStatus::Off;
+        let request = self.file_search_request(self.query.trim());
+        self.query_id = self.new_search_id();
+        match request {
+            Some(request) => {
+                self.everything.search(SearchRequest { query_id: self.query_id, ..request });
+                self.file_status = FileSearchStatus::Searching;
+            }
+            None => {
+                self.file_hits.clear();
+                self.file_status = FileSearchStatus::Off;
+            }
         }
         // Until Everything answers, the previous file hits stay, re-scored against the
         // new query, so the list does not flicker on every keystroke.
         self.rebuild_results();
     }
 
+    fn new_search_id(&mut self) -> u64 {
+        self.last_search_id += 1;
+        self.last_search_id
+    }
+
+    /// The Everything search for `query`, without its id; None when files are not
+    /// searched for it.
+    fn file_search_request(&self, query: &str) -> Option<SearchRequest> {
+        let search = &self.config.search;
+        (search.everything_enabled && query.chars().count() >= MIN_FILE_QUERY_CHARS).then(|| SearchRequest {
+            query_id: 0,
+            text: query.to_string(),
+            excluded_paths: search.excluded_paths.clone(),
+            instance: search.everything_instance.clone(),
+        })
+    }
+
+    /// Runs the Pinned settings page's search when its text has changed.
+    fn update_pin_search(&mut self) {
+        if self.pin_search == self.pin_search_done_for {
+            return;
+        }
+        self.pin_search_done_for = self.pin_search.clone();
+        let query = self.pin_search.trim().to_string();
+        let request = self.file_search_request(&query);
+        self.pin_file_search_id = self.new_search_id();
+        self.pin_file_search_pending = request.is_some();
+        match request {
+            Some(request) => self.everything.search(SearchRequest { query_id: self.pin_file_search_id, ..request }),
+            None => self.pin_file_hits.clear(),
+        }
+        self.rebuild_pin_search_results();
+    }
+
+    fn rebuild_pin_search_results(&mut self) {
+        let query = self.pin_search.trim().to_string();
+        let mut results = self.ranked_results(&query, &self.pin_file_hits);
+        results.truncate(PIN_SEARCH_RESULTS);
+        self.pin_search_results = results;
+    }
+
     fn rebuild_results(&mut self) {
-        let query = self.query.trim();
-        self.results.clear();
+        let query = self.query.trim().to_string();
+        self.results = self.ranked_results(&query, &self.file_hits);
         if query.is_empty() {
             return;
+        }
+        let pins_first = self.pins_containing(&query);
+        self.results.retain(|r| !pins_first.iter().any(|pin| pin.target == r.target));
+        self.results.splice(0..0, pins_first);
+        self.results.truncate(self.config.search.max_results.max(1));
+        self.selected = self.selected.min(self.results.len().saturating_sub(1));
+    }
+
+    /// Apps and files matching `query`, best first, with at most a few files of each name.
+    fn ranked_results(&self, query: &str, file_hits: &[FileHit]) -> Vec<ResultItem> {
+        let mut results = Vec::new();
+        if query.is_empty() {
+            return results;
         }
         let uses_search_syntax = query.contains([':', '"', '|', '<', '>', '!', '*', '?', '\\']);
 
         for app in &self.apps {
             if let Some(score) = ranking::name_match_score(&app.name, query) {
-                self.results.push(ResultItem {
+                results.push(ResultItem {
                     title: app.name.clone(),
                     subtitle: "App".into(),
                     kind: ResultKind::App,
@@ -724,20 +812,18 @@ impl LauncherApp {
                 });
             }
         }
-        let app_paths: std::collections::HashSet<String> = self
-            .results
+        let app_paths: std::collections::HashSet<String> = results
             .iter()
             .filter_map(|r| r.target.file_path().map(|p| p.to_lowercase()))
             .collect();
         // Steam's Start menu shortcuts are "<game name>.url" files.
-        let steam_shortcut_names: std::collections::HashSet<String> = self
-            .results
+        let steam_shortcut_names: std::collections::HashSet<String> = results
             .iter()
             .filter(|r| matches!(r.target, LaunchTarget::SteamGame { .. }))
             .map(|r| format!("{}.url", r.title.to_lowercase()))
             .collect();
 
-        for hit in &self.file_hits {
+        for hit in file_hits {
             if app_paths.contains(&hit.full_path.to_lowercase()) || steam_shortcut_names.contains(&hit.name.to_lowercase()) {
                 continue;
             }
@@ -750,7 +836,7 @@ impl LauncherApp {
             let kind = if hit.is_folder { ResultKind::Folder } else { ResultKind::File };
             let target = LaunchTarget::Path { path: hit.full_path.clone() };
             let folder = hit.full_path.rsplit_once('\\').map_or("", |(dir, _)| dir).to_string();
-            self.results.push(ResultItem {
+            results.push(ResultItem {
                 title: hit.name.clone(),
                 subtitle: folder,
                 kind,
@@ -761,10 +847,10 @@ impl LauncherApp {
                 target,
             });
         }
-        self.results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.len().cmp(&b.title.len())));
+        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.len().cmp(&b.title.len())));
         // Copies of one file name in many folders would fill the list; keep the best few.
         let mut copies_shown: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        self.results.retain(|r| {
+        results.retain(|r| {
             if r.kind == ResultKind::App {
                 return true;
             }
@@ -772,11 +858,7 @@ impl LauncherApp {
             *shown += 1;
             *shown <= MAX_FILES_WITH_SAME_NAME
         });
-        let pins_first = self.pins_containing(query);
-        self.results.retain(|r| !pins_first.iter().any(|pin| pin.target == r.target));
-        self.results.splice(0..0, pins_first);
-        self.results.truncate(self.config.search.max_results.max(1));
-        self.selected = self.selected.min(self.results.len().saturating_sub(1));
+        results
     }
 
     /// Pins whose name contains every word of the query, as results to show above all
@@ -1135,27 +1217,37 @@ impl LauncherApp {
     /// Nothing is still on its way: apps listed, files searched, icons loaded, answers
     /// arrived, the settings page done scrolling, and the window at the size and
     /// visibility asked for.
-    fn is_settled(&self, ctx: &egui::Context) -> bool {
-        let background_done = self.query == self.results_query
-            && !self.settings_scrolling
-            && self.apps_incoming.is_none()
-            && self.apps_loaded_at.is_some()
-            && !matches!(self.file_status, FileSearchStatus::Searching)
-            && !self.icons.loading()
-            && self.answer.as_ref().is_none_or(|a| matches!(a.state, AnswerState::Ended(_)))
-            && self.chat.as_ref().is_none_or(|c| !c.reply_arriving())
-            && !self.question_waiting_for_pause();
+    /// What the launcher is still waiting for before a test command is answered; empty
+    /// once settled.
+    fn unsettled_reasons(&self, ctx: &egui::Context) -> Vec<&'static str> {
         let window_matches = self.hwnd.is_none_or(|hwnd| {
             let visible = window::is_visible(hwnd);
             let height_points = window::screen_rect(hwnd).3 as f32 / ctx.pixels_per_point();
             visible == self.visible && (!visible || (height_points - self.last_height).abs() < 1.5)
         });
-        background_done && window_matches && !ctx.will_discard()
+        [
+            (self.query != self.results_query, "search to run"),
+            (self.settings_scrolling, "settings to stop scrolling"),
+            (self.apps_incoming.is_some() || self.apps_loaded_at.is_none(), "app list"),
+            (matches!(self.file_status, FileSearchStatus::Searching), "file search"),
+            (self.icons.loading(), "icons"),
+            (self.answer.as_ref().is_some_and(|a| !matches!(a.state, AnswerState::Ended(_))), "answer"),
+            (self.chat.as_ref().is_some_and(|c| c.reply_arriving()), "chat reply"),
+            (self.question_waiting_for_pause(), "pause before asking"),
+            (self.pin_search != self.pin_search_done_for, "pin search to run"),
+            (self.pin_file_search_pending, "pin file search"),
+            (!window_matches, "window size"),
+            (ctx.will_discard(), "frame discarded"),
+        ]
+        .into_iter()
+        .filter_map(|(waiting, reason)| waiting.then_some(reason))
+        .collect()
     }
 
     /// Called at the end of every frame while a command waits for its reply.
     fn note_whether_settled(&mut self, ctx: &egui::Context) {
-        let settled = self.is_settled(ctx);
+        self.waiting_for = self.unsettled_reasons(ctx);
+        let settled = self.waiting_for.is_empty();
         let frame = self.frame_number;
         let Some(pending) = &mut self.pending_reply else { return };
         if settled {
@@ -1229,7 +1321,7 @@ impl LauncherApp {
         };
         format!(
             "visible={} view={view} query={:?} results={} pinned={} selected={} file_search={file_search} answer={answer} chat={chat} \
-             launch_with={} recording_shortcut={} shortcut_problem={:?} \
+             waiting_for={:?} launch_with={} recording_shortcut={} shortcut_problem={:?} pin_search={:?} pin_search_results={:?} pinned_names={:?} \
              theme={} brightness_behind={behind} tint_opacity={:.2} \
              window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
             if self.visible { "yes" } else { "no" },
@@ -1237,9 +1329,13 @@ impl LauncherApp {
             self.results.len(),
             self.config.pinned.len(),
             self.selected,
+            self.waiting_for,
             self.config.hotkeys.launch_with,
             if self.recording_shortcut { "yes" } else { "no" },
             self.recorded_shortcut_problem.unwrap_or("none"),
+            self.pin_search,
+            self.pin_search_results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            self.config.pinned.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             if self.palette.dark { "dark" } else { "light" },
             f32::from(self.palette.tint.a()) / 255.0,
             shapes.join(" "),
@@ -1275,6 +1371,7 @@ impl eframe::App for LauncherApp {
         if self.query != self.results_query {
             self.on_query_changed();
         }
+        self.update_pin_search();
         self.ask_once_typing_pauses(ctx);
     }
 
