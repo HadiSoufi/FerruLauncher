@@ -277,6 +277,9 @@ impl LauncherApp {
         if let Some(hwnd) = hwnd {
             window::make_launcher_window(hwnd, test_mode.is_some());
             window::turn_off_dwm_frame(hwnd);
+            if !window::stop_raw_keyboard_input() {
+                event_log::write("Windows kept the launcher on raw keyboard input; Start may open on a Win tap");
+            }
             window::clip_to_shapes(hwnd, &[]);
             glass = Glass::new(hwnd).ok();
             let glass_window = glass.as_ref().map(|g| g.window());
@@ -935,11 +938,6 @@ impl eframe::App for LauncherApp {
         self.send_settled_reply(ctx);
         if let Some(source) = signal::take_toggle_request() {
             if self.visible { self.hide(ctx, source.label()) } else { self.show(ctx, source.label()) }
-        }
-        if signal::take_focus_request() && self.visible && self.test_mode.is_none() {
-            let now = Instant::now();
-            self.focus = Some(FocusAttempts { shown_at: now, last: now, count: 0, tried_with_alt: false });
-            ctx.request_repaint();
         }
         self.hide_when_dismissed(ctx);
         if window::take_key_without_focus() {

@@ -15,7 +15,6 @@ use windows::Win32::{
 static UI_CONTEXT: OnceLock<eframe::egui::Context> = OnceLock::new();
 static TOGGLE_REQUESTED: Mailbox<ToggleSource> = Mailbox::new();
 static HIDE_REQUESTED: Mailbox<HideReason> = Mailbox::new();
-static FOCUS_REQUESTED: Mailbox<()> = Mailbox::new();
 
 /// What asked to show or hide the launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,15 +113,6 @@ pub fn request_toggle(source: ToggleSource) {
 
 pub fn take_toggle_request() -> Option<ToggleSource> {
     TOGGLE_REQUESTED.take()
-}
-
-/// Asks the UI to take the front again, as it does after showing.
-pub fn request_focus() {
-    FOCUS_REQUESTED.send(());
-}
-
-pub fn take_focus_request() -> bool {
-    FOCUS_REQUESTED.take().is_some()
 }
 
 pub fn request_hide(reason: HideReason) {

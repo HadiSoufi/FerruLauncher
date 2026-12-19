@@ -13,7 +13,7 @@ use std::{
     cell::{Cell, RefCell},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Instant,
 };
@@ -21,7 +21,7 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{
         Shutdown::LockWorkStation,
-        SystemInformation::{GetTickCount, GetTickCount64},
+        SystemInformation::GetTickCount,
         Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
     },
     UI::{
@@ -64,13 +64,6 @@ static KEEP_START_CLOSED: AtomicBool = AtomicBool::new(false);
 /// A Windows key is physically down, as the hook saw it. GetAsyncKeyState misses a press
 /// the hook swallowed.
 static WINDOWS_KEY_HELD: AtomicBool = AtomicBool::new(false);
-/// GetTickCount64 when a held-back Win was last passed on to Windows with another key.
-static PASSED_ON_AT_TICK: AtomicU64 = AtomicU64::new(0);
-/// GetTickCount64 when a held-back Win was last tapped.
-static HELD_BACK_TAP_AT_TICK: AtomicU64 = AtomicU64::new(0);
-/// Start coming to the front this long after a held-back Win tap, with no Win shortcut
-/// passed on to Windows meanwhile, was not asked for. It has come 125 to 650 ms after one.
-const UNASKED_START_MS: u64 = 1500;
 /// Windows refused the combination: another program, or Windows itself, has it.
 static REGISTRATION_FAILED: AtomicBool = AtomicBool::new(false);
 static HOTKEY_THREAD: MessageThread = MessageThread::new();
@@ -111,6 +104,10 @@ fn release_without_effect(modifier_vk: u16) {
 }
 
 const NO_KEY: u16 = 0xFF;
+
+/// Key events sent with this as their extra information count as the keyboard's, so
+/// `tools/mash_win.py` can press the launch key as a person would.
+const KEYBOARD_STAND_IN: usize = 0x4C41_554E;
 const KEY_L: u16 = 0x4C;
 
 /// While Start is kept closed, holds a Windows key press back from Windows until another
@@ -152,7 +149,6 @@ fn hold_back_windows_key(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         return true;
     }
     WIN_PRESS.set(WinPress::PassedOn);
-    PASSED_ON_AT_TICK.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
     event_log::write(format_args!("Win+{} passed on to Windows", shortcut::key_name(vk)));
     let extended = if info.flags.0 & LLKHF_EXTENDED.0 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
     send_keys([(windows_key, KEYEVENTF_EXTENDEDKEY), (vk, extended)]);
@@ -202,9 +198,6 @@ fn watch_for_tap(vk: u16, down: bool, held_back: bool) -> Option<LRESULT> {
                 if kept_from_windows && !held_back {
                     release_without_effect(vk);
                 }
-                if held_back {
-                    HELD_BACK_TAP_AT_TICK.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-                }
                 HOTKEY_THREAD.post(TAP_TOGGLE_MESSAGE);
                 let kept = match key {
                     _ if held_back => "; Windows never saw it",
@@ -229,23 +222,6 @@ fn watch_for_tap(vk: u16, down: bool, held_back: bool) -> Option<LRESULT> {
     })
 }
 
-/// Whether Start is kept closed: the hook holds every Win press back from Windows.
-pub fn keeps_start_closed() -> bool {
-    KEEP_START_CLOSED.load(Ordering::Relaxed)
-}
-
-/// Whether Start, coming to the front now, opened by itself after a held-back Win tap
-/// rather than for a Win shortcut the user pressed.
-pub fn start_would_be_unasked() -> bool {
-    let now = unsafe { GetTickCount64() };
-    let tapped_at = HELD_BACK_TAP_AT_TICK.load(Ordering::Relaxed);
-    let passed_on_at = PASSED_ON_AT_TICK.load(Ordering::Relaxed);
-    keeps_start_closed()
-        && tapped_at != 0
-        && now.saturating_sub(tapped_at) < UNASKED_START_MS
-        && now.saturating_sub(passed_on_at) >= UNASKED_START_MS
-}
-
 /// Whether the hook has seen a Windows key go down and not yet come up.
 pub fn windows_key_held() -> bool {
     WINDOWS_KEY_HELD.load(Ordering::Relaxed)
@@ -261,36 +237,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     answer
 }
 
-/// Logs a key event in the second after the launcher shows, and any Windows key event
-/// that a program sent rather than the keyboard, to find what opens Start while the hook
-/// holds Win back. Character keys are logged without saying which.
-fn log_key_near_showing(vk: u16, down: bool, injected: bool) {
-    const NEAR_SHOWING_MS: u64 = 1000;
-    let windows_key = Modifier::of_key(vk) == Some(Modifier::Win);
-    let since_shown = dismiss::ms_since_shown().filter(|ms| *ms <= NEAR_SHOWING_MS);
-    if windows_key && !injected || !(since_shown.is_some() || windows_key && injected) {
-        return;
-    }
-    let is_character = matches!(vk, 0x30..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDF | 0x60..=0x6F | 0x20);
-    let key = if is_character { "a character key".to_string() } else { shortcut::key_name(vk) };
-    let what = if down { "down" } else { "up" };
-    let source = if injected { "sent by a program" } else { "from the keyboard" };
-    let when = since_shown.map(|ms| format!(", {ms} ms after showing")).unwrap_or_default();
-    event_log::write(format_args!("{key} {what}, {source}{when}"));
-}
-
 unsafe fn answer_key_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
+        let injected = info.flags.0 & LLKHF_INJECTED.0 != 0 && info.dwExtraInfo != KEYBOARD_STAND_IN;
         let down = match wparam.0 as u32 {
             WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
             WM_KEYUP | WM_SYSKEYUP => Some(false),
             _ => None,
         };
-        if let Some(down) = down {
-            log_key_near_showing(info.vkCode as u16, down, injected);
-        }
         if let (false, Some(down)) = (injected, down) {
             let vk = info.vkCode as u16;
             let windows_key = Modifier::of_key(vk) == Some(Modifier::Win);

@@ -27,8 +27,11 @@ use windows::{
         },
         UI::{
             Controls::MARGINS,
-            Input::KeyboardAndMouse::{
+            Input::{
+                RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
+                KeyboardAndMouse::{
                 GetAsyncKeyState, GetFocus, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, SetFocus, VK_LWIN, VK_MENU, VK_RWIN,
+                },
             },
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
@@ -405,6 +408,23 @@ fn read_screen(left: i32, top: i32, width: i32, height: i32) -> Option<Vec<u8>> 
         ReleaseDC(None, screen);
         pixels
     }
+}
+
+/// The HID usage page and usage that name keyboards, for raw input.
+const GENERIC_DESKTOP_USAGE_PAGE: u16 = 1;
+const KEYBOARD_USAGE: u16 = 6;
+
+/// Takes the process off raw keyboard input, which winit signs every program up for and
+/// the launcher does not use. While a program signed up for it is in front, Windows opens
+/// Start for a Win tap that the keyboard hook swallowed. Returns whether Windows agreed.
+pub fn stop_raw_keyboard_input() -> bool {
+    let keyboard = RAWINPUTDEVICE {
+        usUsagePage: GENERIC_DESKTOP_USAGE_PAGE,
+        usUsage: KEYBOARD_USAGE,
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    };
+    unsafe { RegisterRawInputDevices(&[keyboard], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok() }
 }
 
 /// How `take_focus` went.
