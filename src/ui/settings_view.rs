@@ -244,7 +244,7 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
     let p = app.palette;
     let appearance = &mut app.config.appearance;
     card(ui, p, |rows| {
-        rows.row("Windows colours", |ui| {
+        rows.row("Use Windows' Colors", |ui| {
             toggle(ui, p, &mut appearance.match_windows);
         });
         rows.shown_when(!appearance.match_windows, |rows| {
