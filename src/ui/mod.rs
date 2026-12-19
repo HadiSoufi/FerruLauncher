@@ -1,14 +1,15 @@
 //! The launcher window: state, show/hide, search and actions. Drawing lives in
 //! `search_view` and `settings_view`.
 
+mod chat_view;
 mod search_view;
 mod settings_view;
 pub mod theme;
 
 use crate::{
-    answers::{self, AnswerEnd, Answers, Update as AnswerUpdate},
+    answers::{self, AnswerEnd, Answers, Speaker, Turn, Update as AnswerUpdate},
     api_key,
-    config::{Backdrop, Config, LaunchHistory, LaunchTarget},
+    config::{AnswerPosition, Backdrop, Config, LaunchHistory, LaunchTarget},
     everything::{EverythingSearch, FileHit, SearchOutcome, SearchRequest},
     glass::{Glass, GlassShape, Tint},
     hotkey,
@@ -54,6 +55,8 @@ pub struct ResultItem {
 pub enum View {
     Search,
     Settings,
+    /// A chat with Claude, continuing from the answer card.
+    Chat,
 }
 
 /// Transparent space around everything drawn, in points. egui's anti-aliased edges
@@ -93,8 +96,15 @@ pub enum Action {
     /// Asks Claude about the query (Tab).
     Ask,
     CopyAnswer,
+    CopyText(String),
+    /// Opens the chat that continues from the answer card.
+    OpenChat,
+    CloseChat,
+    /// Sends the chat's reply box.
+    SendChat,
     SaveApiKey(String),
     RemoveApiKey,
+    RevealSettingsFile,
 }
 
 /// Where the answer above the search box has got to.
@@ -104,6 +114,65 @@ pub enum AnswerState {
     Waiting,
     Streaming,
     Ended(AnswerEnd),
+}
+
+/// A chat with Claude that began with the answer card's question and answer.
+pub struct Chat {
+    pub messages: Vec<ChatMessage>,
+    /// What is typed in the reply box.
+    pub draft: String,
+    /// Moves keyboard focus to the reply box on the next frame.
+    pub focus_draft: bool,
+}
+
+pub struct ChatMessage {
+    pub speaker: Speaker,
+    pub text: String,
+    /// Always ended for your messages.
+    pub state: AnswerState,
+    /// The request Claude's message comes from.
+    request_id: u64,
+}
+
+impl Chat {
+    fn from_card(card: &AnswerCard) -> Self {
+        let question = ChatMessage { speaker: Speaker::You, text: card.question.clone(), state: AnswerState::Ended(AnswerEnd::Complete), request_id: 0 };
+        let answer = ChatMessage { speaker: Speaker::Claude, text: card.text.clone(), state: card.state.clone(), request_id: card.request_id };
+        Self { messages: vec![question, answer], draft: String::new(), focus_draft: true }
+    }
+
+    pub fn reply_arriving(&self) -> bool {
+        self.messages.last().is_some_and(|m| m.speaker == Speaker::Claude && !matches!(m.state, AnswerState::Ended(_)))
+    }
+
+    fn message_from_request(&mut self, id: u64) -> Option<&mut ChatMessage> {
+        self.messages.iter_mut().find(|m| m.speaker == Speaker::Claude && m.request_id == id)
+    }
+
+    /// The conversation to send: every exchange Claude answered, and your last message.
+    /// An exchange whose reply failed or was declined is left out, so yours and
+    /// Claude's messages alternate.
+    fn conversation(&self) -> Vec<Turn> {
+        let mut turns = Vec::new();
+        let mut unanswered: Option<&ChatMessage> = None;
+        for message in &self.messages {
+            match message.speaker {
+                Speaker::You => unanswered = Some(message),
+                Speaker::Claude => {
+                    let answered = matches!(message.state, AnswerState::Ended(AnswerEnd::Complete | AnswerEnd::CutOff))
+                        && !message.text.trim().is_empty();
+                    if let (Some(yours), true) = (unanswered.take(), answered) {
+                        turns.push(Turn { speaker: Speaker::You, text: yours.text.clone() });
+                        turns.push(Turn { speaker: Speaker::Claude, text: message.text.trim().to_string() });
+                    }
+                }
+            }
+        }
+        if let Some(yours) = unanswered {
+            turns.push(Turn { speaker: Speaker::You, text: yours.text.clone() });
+        }
+        turns
+    }
 }
 
 #[derive(Clone)]
@@ -158,6 +227,7 @@ pub struct LauncherApp {
     /// Highlighted result, or highlighted pinned tile when the query is empty.
     pub selected: usize,
     pub view: View,
+    pub settings_page: settings_view::Page,
 
     visible: bool,
     shown_at: Instant,
@@ -185,6 +255,9 @@ pub struct LauncherApp {
     answers: Answers,
     /// The answer shown above the search box.
     pub answer: Option<AnswerCard>,
+    /// The chat opened from an answer; kept when the launcher hides, and resumed when
+    /// the same answer is clicked again.
+    pub chat: Option<Chat>,
     /// Finished answers from this session, by question; shown again without asking.
     answered: HashMap<String, AnswerCard>,
     query_changed_at: Instant,
@@ -195,6 +268,9 @@ pub struct LauncherApp {
     pub api_key_saved: bool,
     /// Why the last attempt to save a key failed.
     pub api_key_error: Option<String>,
+    /// Pixels to move the window down at the start of the next frame, whose layout has
+    /// that much less room above the search box.
+    window_shift: Option<i32>,
     /// How far the settings page is scrolled, as of the last frame that drew it.
     settings_scroll: f32,
     /// The settings page scrolled during this frame (it eases toward a wheel's target).
@@ -254,11 +330,13 @@ impl LauncherApp {
             everything: EverythingSearch::spawn(wake.clone()),
             answers: Answers::spawn(test_mode.is_some(), wake.clone()),
             answer: None,
+            chat: None,
             answered: HashMap::new(),
             query_changed_at: Instant::now(),
             no_key_found: false,
             api_key_saved: api_key::read().is_some(),
             api_key_error: None,
+            window_shift: None,
             settings_scroll: 0.0,
             settings_scrolling: false,
             file_hits: Vec::new(),
@@ -270,6 +348,7 @@ impl LauncherApp {
             results: Vec::new(),
             selected: 0,
             view: View::Search,
+            settings_page: settings_view::Page::General,
             visible: false,
             shown_at: Instant::now(),
             done_asking_for_focus: true,
@@ -332,9 +411,9 @@ impl LauncherApp {
         if let Some(hwnd) = self.hwnd {
             match self.test_mode {
                 Some(test) => window::place_at(hwnd, test.position),
-                None => window::place_on_cursor_monitor(hwnd, (self.answer_space() * ctx.pixels_per_point()).round() as i32),
+                None => window::place_on_cursor_monitor(hwnd, (self.space_above_search() * ctx.pixels_per_point()).round() as i32),
             }
-            let tallest = (self.answer_space() + search_view::tallest_height(self.config.search.max_results)) * ctx.pixels_per_point();
+            let tallest = (self.answer_room() + search_view::tallest_height(self.config.search.max_results)) * ctx.pixels_per_point();
             self.brightness_behind = window::brightness_behind(hwnd, tallest.ceil() as i32);
         }
         self.refresh_palette(ctx);
@@ -369,6 +448,13 @@ impl LauncherApp {
         dismiss::stop_watching();
         self.answers.stop();
         self.answer = None;
+        if let Some(message) = self.chat.as_mut().and_then(|c| c.messages.last_mut()).filter(|m| !matches!(m.state, AnswerState::Ended(_))) {
+            message.state = AnswerState::Ended(if message.text.trim().is_empty() {
+                AnswerEnd::Failed("Stopped when the launcher closed.".into())
+            } else {
+                AnswerEnd::CutOff
+            });
+        }
         match self.hwnd {
             Some(hwnd) => window::set_visible_without_activating(hwnd, false),
             None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
@@ -494,30 +580,46 @@ impl LauncherApp {
         self.icons.receive(ctx);
         for update in self.answers.updates.try_iter() {
             match update {
+                // A chat opened while the card's answer is arriving shares its request.
                 AnswerUpdate::Text { id, text } => {
                     if let Some(card) = self.answer.as_mut().filter(|c| c.request_id == id) {
                         card.text.push_str(&text);
                         card.state = AnswerState::Streaming;
                     }
+                    if let Some(message) = self.chat.as_mut().and_then(|c| c.message_from_request(id)) {
+                        message.text.push_str(&text);
+                        message.state = AnswerState::Streaming;
+                    }
                 }
                 AnswerUpdate::Finished { id, end } => {
-                    let Some(card) = self.answer.as_mut().filter(|c| c.request_id == id) else { continue };
                     if end == AnswerEnd::NoKey {
                         self.no_key_found = true;
                     }
-                    let keep = matches!(end, AnswerEnd::Complete | AnswerEnd::CutOff | AnswerEnd::Declined);
-                    card.state = AnswerState::Ended(end);
-                    if keep {
-                        self.answered.insert(card.question.clone(), card.clone());
+                    if let Some(message) = self.chat.as_mut().and_then(|c| c.message_from_request(id)) {
+                        message.state = AnswerState::Ended(end.clone());
+                    }
+                    if let Some(card) = self.answer.as_mut().filter(|c| c.request_id == id) {
+                        let keep = matches!(end, AnswerEnd::Complete | AnswerEnd::CutOff | AnswerEnd::Declined);
+                        card.state = AnswerState::Ended(end);
+                        if keep {
+                            self.answered.insert(card.question.clone(), card.clone());
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Room above the search box for the answer card, in points; kept whether or not an
-    /// answer is showing, so the search box stays where it is when one appears.
-    pub fn answer_space(&self) -> f32 {
+    /// Room above the search box for the answer card, in points: kept whether or not an
+    /// answer is showing, so the search box stays where it is when one appears. Only
+    /// when answers go above the search box.
+    pub fn space_above_search(&self) -> f32 {
+        let answers = &self.config.answers;
+        if answers.enabled && answers.position == AnswerPosition::AboveSearch { search_view::ANSWER_SPACE } else { 0.0 }
+    }
+
+    /// The most the answer card adds to the window's height, wherever it goes.
+    fn answer_room(&self) -> f32 {
         if self.config.answers.enabled { search_view::ANSWER_SPACE } else { 0.0 }
     }
 
@@ -731,10 +833,35 @@ impl LauncherApp {
                 }
             }
             Action::OpenSettings => self.view = View::Settings,
-            Action::CloseSettings => {
+            Action::CloseSettings | Action::CloseChat => {
                 self.view = View::Search;
                 self.focus_query_next_frame = true;
             }
+            Action::OpenChat => {
+                let Some(card) = &self.answer else { return };
+                let resumes = self.chat.as_ref().is_some_and(|c| c.messages.first().is_some_and(|m| m.text == card.question));
+                if resumes {
+                    if let Some(chat) = &mut self.chat {
+                        chat.focus_draft = true;
+                    }
+                } else {
+                    self.chat = Some(Chat::from_card(card));
+                }
+                self.view = View::Chat;
+            }
+            Action::SendChat => {
+                let Some(chat) = &mut self.chat else { return };
+                let text = chat.draft.trim().to_string();
+                if text.is_empty() || chat.reply_arriving() {
+                    return;
+                }
+                chat.draft.clear();
+                chat.focus_draft = true;
+                chat.messages.push(ChatMessage { speaker: Speaker::You, text, state: AnswerState::Ended(AnswerEnd::Complete), request_id: 0 });
+                let request_id = self.answers.reply_in_chat(chat.conversation());
+                chat.messages.push(ChatMessage { speaker: Speaker::Claude, text: String::new(), state: AnswerState::Waiting, request_id });
+            }
+            Action::CopyText(text) => ctx.copy_text(text),
             Action::Hide => self.hide(ctx, "Escape"),
             Action::Ask => {
                 // A failed answer is asked again; one that arrived or is arriving is kept.
@@ -761,6 +888,12 @@ impl LauncherApp {
                 }
                 Err(reason) => self.api_key_error = Some(reason),
             },
+            Action::RevealSettingsFile => {
+                let path = crate::config::data_dir().join("config.toml").display().to_string();
+                if shell::reveal_in_explorer(&LaunchTarget::Path { path }) {
+                    self.hide(ctx, "showed the settings file");
+                }
+            }
             Action::RemoveApiKey => {
                 api_key::remove();
                 self.api_key_saved = api_key::read().is_some();
@@ -771,6 +904,17 @@ impl LauncherApp {
 
     /// Re-applies settings that live outside the config file.
     pub fn settings_changed(&mut self, ctx: &egui::Context, previous: &Config) {
+        let space_above_before = {
+            let answers = &previous.answers;
+            if answers.enabled && answers.position == AnswerPosition::AboveSearch { search_view::ANSWER_SPACE } else { 0.0 }
+        };
+        let space_above_now = self.space_above_search();
+        if space_above_now != space_above_before {
+            // Moves the window so that what is below the room (the search box, or this
+            // page) stays where it is on screen.
+            self.window_shift = Some(((space_above_before - space_above_now) * ctx.pixels_per_point()).round() as i32);
+            ctx.request_repaint();
+        }
         let config = &self.config;
         if config.appearance != previous.appearance {
             if config.appearance.match_windows && !previous.appearance.match_windows {
@@ -936,6 +1080,7 @@ impl LauncherApp {
             && !matches!(self.file_status, FileSearchStatus::Searching)
             && !self.icons.loading()
             && self.answer.as_ref().is_none_or(|a| matches!(a.state, AnswerState::Ended(_)))
+            && self.chat.as_ref().is_none_or(|c| !c.reply_arriving())
             && !self.question_waiting_for_pause();
         let window_matches = self.hwnd.is_none_or(|hwnd| {
             let visible = window::is_visible(hwnd);
@@ -983,8 +1128,9 @@ impl LauncherApp {
             })
             .collect();
         let view = match self.view {
-            View::Search => "search",
-            View::Settings => "settings",
+            View::Search => "search".to_string(),
+            View::Settings => format!("settings/{}", self.settings_page.name()),
+            View::Chat => "chat".to_string(),
         };
         let file_search = match &self.file_status {
             FileSearchStatus::Off => "off".to_string(),
@@ -996,23 +1142,28 @@ impl LauncherApp {
             Some(b) => format!("{:.0}..{:.0}", b.darkest, b.brightest),
             None => "unknown".into(),
         };
+        let state_name = |state: &AnswerState| match state {
+            AnswerState::Waiting => "waiting".to_string(),
+            AnswerState::Streaming => "arriving".to_string(),
+            AnswerState::Ended(AnswerEnd::Complete) => "complete".to_string(),
+            AnswerState::Ended(AnswerEnd::CutOff) => "cut-off".to_string(),
+            AnswerState::Ended(AnswerEnd::Declined) => "declined".to_string(),
+            AnswerState::Ended(AnswerEnd::NoKey) => "no-key".to_string(),
+            AnswerState::Ended(AnswerEnd::Failed(reason)) => format!("failed({reason})"),
+        };
         let answer = match &self.answer {
             None => "none".to_string(),
-            Some(card) => {
-                let state = match &card.state {
-                    AnswerState::Waiting => "waiting".to_string(),
-                    AnswerState::Streaming => "arriving".to_string(),
-                    AnswerState::Ended(AnswerEnd::Complete) => "complete".to_string(),
-                    AnswerState::Ended(AnswerEnd::CutOff) => "cut-off".to_string(),
-                    AnswerState::Ended(AnswerEnd::Declined) => "declined".to_string(),
-                    AnswerState::Ended(AnswerEnd::NoKey) => "no-key".to_string(),
-                    AnswerState::Ended(AnswerEnd::Failed(reason)) => format!("failed({reason})"),
-                };
-                format!("{state} answer_to={:?} answer_text={:?}", card.question, card.text)
+            Some(card) => format!("{} answer_to={:?} answer_text={:?}", state_name(&card.state), card.question, card.text),
+        };
+        let chat = match self.chat.as_ref().and_then(|c| Some((c.messages.len(), c.messages.last()?))) {
+            None => "none".to_string(),
+            Some((count, last)) => {
+                let from = if last.speaker == Speaker::You { "you" } else { "claude" };
+                format!("messages={count} last_from={from} last_state={} last_text={:?}", state_name(&last.state), last.text)
             }
         };
         format!(
-            "visible={} view={view} query={:?} results={} pinned={} selected={} file_search={file_search} answer={answer} \
+            "visible={} view={view} query={:?} results={} pinned={} selected={} file_search={file_search} answer={answer} chat={chat} \
              theme={} brightness_behind={behind} tint_opacity={:.2} \
              window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
             if self.visible { "yes" } else { "no" },
@@ -1082,18 +1233,23 @@ impl LauncherApp {
         self.glass_shapes.clear();
         let mut actions = Vec::new();
         self.settings_scrolling = false;
+        if let (Some(shift), Some(hwnd)) = (self.window_shift.take(), self.hwnd) {
+            let (x, y, _, _) = window::screen_rect(hwnd);
+            window::place_at(hwnd, (x, y + shift));
+        }
         let content_area = ui.max_rect().shrink(EDGE_MARGIN);
-        let answer_space = self.answer_space();
+        let answer_space = self.space_above_search();
         let view_area = content_area.with_min_y(content_area.top() + answer_space);
         let answer_area = content_area.with_max_y(view_area.top());
         let view_height = ui
             .scope_builder(egui::UiBuilder::new().max_rect(view_area), |ui| match self.view {
                 View::Search => search_view::draw(self, ui, &mut actions),
                 View::Settings => settings_view::draw(self, ui, &mut actions),
+                View::Chat => chat_view::draw(self, ui, &mut actions),
             })
             .inner;
-        if self.view == View::Search {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(answer_area), |ui| search_view::answer_card(self, ui, &mut actions));
+        if self.view == View::Search && answer_space > 0.0 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(answer_area), |ui| search_view::answer_above_search(self, ui, &mut actions));
         }
         self.update_window_shape(&ctx);
         for action in actions {

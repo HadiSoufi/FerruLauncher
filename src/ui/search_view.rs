@@ -1,10 +1,11 @@
 //! The search capsule, below it a separate rounded panel holding the pinned tiles
-//! (while the query is empty) or the results list, and above it the answer card.
+//! (while the query is empty) or the results list, and the answer card: above the
+//! capsule, between it and the panel, at the top of the panel, or below the panel.
 
 use super::{Action, AnswerCard, AnswerState, FileSearchStatus, LauncherApp, ResultItem, theme, theme::glyph};
 use crate::{
     answers::{AnswerEnd, MODEL_NAME},
-    config::LaunchTarget,
+    config::{AnswerPosition, LaunchTarget},
     ranking::ResultKind,
 };
 use eframe::egui::{
@@ -30,8 +31,6 @@ const TILE_GAP: f32 = 6.0;
 const ANSWER_MAX_HEIGHT: f32 = 200.0;
 /// Room kept above the capsule for the answer card and the gap beneath it.
 pub const ANSWER_SPACE: f32 = ANSWER_MAX_HEIGHT + GAP;
-/// Inside the answer card: clears its rounded corners at the sides.
-const ANSWER_PADDING: egui::Vec2 = egui::Vec2::new(22.0, 12.0);
 /// The model's name above the answer.
 const ANSWER_LABEL_HEIGHT: f32 = 18.0;
 /// How long the card says "Copied" after it is clicked.
@@ -51,16 +50,26 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     handle_keys(app, &ui.ctx().clone(), actions);
     let capsule_rect = Rect::from_min_size(area.min, vec2(area.width(), CAPSULE_HEIGHT));
     capsule(app, ui, capsule_rect, actions);
+    let position = app.config.answers.enabled.then_some(app.config.answers.position);
+    let mut bottom = capsule_rect.bottom();
+
+    if position == Some(AnswerPosition::BetweenSearchAndResults)
+        && let Some(answer) = lay_out_answer(app, ui, area.width(), AnswerFrame::Glass)
+    {
+        let rect = Rect::from_min_size(pos2(area.left(), bottom + GAP), vec2(area.width(), answer.height));
+        draw_answer(app, ui, rect, answer, actions);
+        bottom = rect.bottom();
+    }
 
     let query_empty = app.query.trim().is_empty();
     if query_empty && app.config.pinned.is_empty() {
-        return CAPSULE_HEIGHT;
+        return bottom - area.top();
     }
 
     // The panel's size is known only after its contents are laid out, so its
     // background goes into a slot reserved beneath them.
     let background = ui.painter().add(egui::Shape::Noop);
-    let panel_top = capsule_rect.bottom() + GAP;
+    let panel_top = bottom + GAP;
     let content_area = Rect::from_min_size(
         pos2(area.left() + PANEL_PADDING, panel_top + PANEL_PADDING),
         vec2(area.width() - 2.0 * PANEL_PADDING, f32::from(u16::MAX)),
@@ -69,6 +78,12 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     if query_empty {
         pinned_tiles(app, &mut panel, actions);
     } else {
+        if position == Some(AnswerPosition::InsideResults)
+            && let Some(answer) = lay_out_answer(app, &panel, content_area.width(), AnswerFrame::InPanel)
+        {
+            let (rect, _) = panel.allocate_exact_size(vec2(content_area.width(), answer.height), Sense::hover());
+            draw_answer(app, &mut panel, rect, answer, actions);
+        }
         results_list(app, &mut panel, actions);
         status_line(app, &mut panel);
     }
@@ -76,7 +91,16 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     let outline = app.palette.outline(app.palette.hairline);
     let shape = app.glass_shape(panel_rect, SHAPE_RADIUS, outline);
     ui.painter().set(background, shape);
-    panel_rect.bottom() - area.top()
+    bottom = panel_rect.bottom();
+
+    if position == Some(AnswerPosition::BelowResults)
+        && let Some(answer) = lay_out_answer(app, ui, area.width(), AnswerFrame::Glass)
+    {
+        let rect = Rect::from_min_size(pos2(area.left(), bottom + GAP), vec2(area.width(), answer.height));
+        draw_answer(app, ui, rect, answer, actions);
+        bottom = rect.bottom();
+    }
+    bottom - area.top()
 }
 
 fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -385,57 +409,133 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
 }
 
-/// Draws the answer card at the bottom of the space above the capsule, as tall as its
-/// text up to `ANSWER_MAX_HEIGHT`.
-pub fn answer_card(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    let Some(card) = app.answer.clone() else { return };
-    let p = app.palette;
+/// Draws the answer card at the bottom of the room kept above the capsule.
+pub fn answer_above_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let area = ui.max_rect();
-    let (body, colour) = answer_body(&card, p);
-    let galley = ui.painter().layout(body, theme::text(14.0), colour, area.width() - 2.0 * ANSWER_PADDING.x);
-    let content_height = ANSWER_LABEL_HEIGHT + galley.size().y;
-    let height = (content_height + 2.0 * ANSWER_PADDING.y).clamp(CAPSULE_HEIGHT, ANSWER_MAX_HEIGHT);
-    let rect = Rect::from_min_max(pos2(area.left(), area.bottom() - GAP - height), pos2(area.right(), area.bottom() - GAP));
-    let shape = app.glass_shape(rect, SHAPE_RADIUS, p.outline(p.hairline));
-    ui.painter().add(shape);
+    let Some(answer) = lay_out_answer(app, ui, area.width(), AnswerFrame::Glass) else { return };
+    let rect = Rect::from_min_max(pos2(area.left(), area.bottom() - GAP - answer.height), pos2(area.right(), area.bottom() - GAP));
+    draw_answer(app, ui, rect, answer, actions);
+}
 
+/// How the answer is set off from what is around it.
+#[derive(Clone, Copy, PartialEq)]
+enum AnswerFrame {
+    /// A glass shape of its own, like the capsule and the panel.
+    Glass,
+    /// A raised block inside the results panel.
+    InPanel,
+}
+
+impl AnswerFrame {
+    /// Between the frame's edge and its text; clears the rounded corners at the sides.
+    fn padding(self) -> egui::Vec2 {
+        match self {
+            AnswerFrame::Glass => vec2(22.0, 12.0),
+            AnswerFrame::InPanel => vec2(16.0, 10.0),
+        }
+    }
+
+    fn min_height(self) -> f32 {
+        match self {
+            AnswerFrame::Glass => CAPSULE_HEIGHT,
+            AnswerFrame::InPanel => ROW_HEIGHT,
+        }
+    }
+}
+
+/// The answer laid out for a frame of a given width.
+struct AnswerLayout {
+    card: AnswerCard,
+    frame: AnswerFrame,
+    text: Arc<Galley>,
+    colour: Color32,
+    /// The frame's height: as tall as its text, up to `ANSWER_MAX_HEIGHT`.
+    height: f32,
+}
+
+fn lay_out_answer(app: &LauncherApp, ui: &Ui, width: f32, frame: AnswerFrame) -> Option<AnswerLayout> {
+    let card = app.answer.clone()?;
+    let (body, colour) = answer_body(&card, app.palette);
+    let padding = frame.padding();
+    let text = ui.painter().layout(body, theme::text(14.0), colour, width - 2.0 * padding.x);
+    let height = (ANSWER_LABEL_HEIGHT + text.size().y + 2.0 * padding.y).clamp(frame.min_height(), ANSWER_MAX_HEIGHT);
+    Some(AnswerLayout { card, frame, text, colour, height })
+}
+
+/// Draws the answer in `rect`: its frame, the model's name, a copy button, and the text
+/// (scrolling when it is taller than the frame allows). Clicking it opens a chat.
+fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, answer: AnswerLayout, actions: &mut Vec<Action>) {
+    let p = app.palette;
+    match answer.frame {
+        AnswerFrame::Glass => {
+            let shape = app.glass_shape(rect, SHAPE_RADIUS, p.outline(p.hairline));
+            ui.painter().add(shape);
+        }
+        AnswerFrame::InPanel => {
+            ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.surface);
+        }
+    }
+
+    let card = &answer.card;
     let has_text = !card.text.trim().is_empty();
-    let response = ui.interact(rect, Id::unique("answer-card"), if has_text { Sense::click() } else { Sense::hover() });
-    let inner = rect.shrink2(ANSWER_PADDING);
+    let opens_chat = !matches!(card.state, AnswerState::Ended(AnswerEnd::Failed(_) | AnswerEnd::NoKey));
+    let response = ui.interact(rect, Id::unique("answer-card"), if opens_chat { Sense::click() } else { Sense::hover() });
+    let inner = rect.shrink2(answer.frame.padding());
     ui.painter().text(inner.left_top(), Align2::LEFT_TOP, MODEL_NAME, theme::semibold(11.0), p.text_faint);
+
+    // The copy button, at the top right, is added after the card so it takes clicks
+    // over it.
+    let mut hint_right = inner.right();
+    if has_text {
+        let copy_rect = Rect::from_center_size(pos2(inner.right() - 7.0, inner.top() + 7.0), vec2(24.0, 24.0));
+        let copy = ui.interact(copy_rect, Id::unique("answer-copy"), Sense::click()).on_hover_text("Copy");
+        let colour = if copy.hovered() { p.text } else { p.text_faint };
+        ui.painter().text(copy_rect.center(), Align2::CENTER_CENTER, glyph::COPY, theme::icon(12.0), colour);
+        if copy.clicked() {
+            actions.push(Action::CopyAnswer);
+        }
+        hint_right = copy_rect.left() - 4.0;
+    }
     let copied_for = card.copied_at.map(|t| t.elapsed()).filter(|e| *e < COPIED_NOTICE);
     let hint = match copied_for {
         Some(_) => "Copied",
-        None if has_text && response.hovered() => "Click to copy",
+        None if opens_chat && response.hovered() => "Click to chat",
         None => "",
     };
-    ui.painter().text(inner.right_top(), Align2::RIGHT_TOP, hint, theme::text(11.0), p.text_faint);
+    ui.painter().text(pos2(hint_right, inner.top()), Align2::RIGHT_TOP, hint, theme::text(11.0), p.text_faint);
     if let Some(elapsed) = copied_for {
         ui.ctx().request_repaint_after(COPIED_NOTICE - elapsed);
     }
 
     let body_rect = inner.with_min_y(inner.top() + ANSWER_LABEL_HEIGHT);
-    if galley.size().y <= body_rect.height() + 0.5 {
-        ui.painter().galley(body_rect.min, galley, colour);
+    let (text, colour) = (answer.text, answer.colour);
+    if text.size().y <= body_rect.height() + 0.5 {
+        ui.painter().galley(body_rect.min, text, colour);
     } else {
         let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)));
         egui::ScrollArea::vertical().id_salt("answer-scroll").max_height(body_rect.height()).show(&mut body_ui, |ui| {
-            let (at, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-            ui.painter().galley(at.min, galley, colour);
+            let (at, _) = ui.allocate_exact_size(text.size(), Sense::hover());
+            ui.painter().galley(at.min, text, colour);
         });
     }
-    if has_text && response.hovered() {
+    if opens_chat && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.clicked() {
-        actions.push(Action::CopyAnswer);
+        actions.push(Action::OpenChat);
     }
 }
 
 /// What the answer card says, and in which colour.
 fn answer_body(card: &AnswerCard, p: theme::Palette) -> (String, Color32) {
-    let text = card.text.trim();
-    match &card.state {
+    reply_text(&card.text, &card.state, p)
+}
+
+/// What a reply from Claude shows as it arrives and once it has ended, and in which
+/// colour: the text, or why there is none.
+pub fn reply_text(text: &str, state: &AnswerState, p: theme::Palette) -> (String, Color32) {
+    let text = text.trim();
+    match state {
         AnswerState::Waiting => ("Asking\u{2026}".into(), p.text_faint),
         AnswerState::Streaming => (text.into(), p.text),
         AnswerState::Ended(AnswerEnd::Complete) if text.is_empty() => ("No answer came back.".into(), p.text_muted),

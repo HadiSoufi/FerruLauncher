@@ -155,7 +155,7 @@ impl Default for Behaviour {
     }
 }
 
-/// Answers from Claude above the search box.
+/// Answers from Claude, in a card near the search box.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Answers {
@@ -163,12 +163,27 @@ pub struct Answers {
     /// Ask by itself once typing pauses on a query that looks like a question; Tab
     /// asks about any query either way.
     pub ask_automatically: bool,
+    pub position: AnswerPosition,
 }
 
 impl Default for Answers {
     fn default() -> Self {
-        Self { enabled: true, ask_automatically: true }
+        Self { enabled: true, ask_automatically: true, position: AnswerPosition::AboveSearch }
     }
+}
+
+/// Where the answer card is drawn.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerPosition {
+    /// Its own card above the search box, in room kept for it so the box never moves.
+    AboveSearch,
+    /// Its own card between the search box and the results panel.
+    BetweenSearchAndResults,
+    /// At the top of the results panel, above the results.
+    InsideResults,
+    /// Its own card below the results panel.
+    BelowResults,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]

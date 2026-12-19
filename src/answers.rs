@@ -1,6 +1,6 @@
-//! Short answers from Claude Haiku 5.5 to questions typed into the search box. A worker
-//! thread with its own async runtime streams each answer from the Anthropic API; asking
-//! a new question stops the one still being answered.
+//! Answers from Claude Haiku 5.5: short ones to questions typed into the search box, and
+//! replies in a chat that continues from one. A worker thread with its own async runtime
+//! streams each reply from the Anthropic API; asking again stops the reply still arriving.
 
 use crate::api_key;
 use anthropic::{
@@ -21,6 +21,8 @@ pub const MODEL_NAME: &str = "Claude Haiku 5.5";
 
 /// Room for a few paragraphs; the card scrolls past its height.
 const MAX_ANSWER_TOKENS: i64 = 2048;
+/// Room for a longer reply in a chat.
+const MAX_CHAT_REPLY_TOKENS: i64 = 4096;
 
 /// Time allowed for each attempt to get the reply's headers.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -49,7 +51,7 @@ pub fn looks_like_question(query: &str) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnswerEnd {
     Complete,
-    /// Stopped at `MAX_ANSWER_TOKENS`.
+    /// Stopped at the most tokens allowed.
     CutOff,
     /// Claude declined to answer (stop reason `refusal`).
     Declined,
@@ -65,8 +67,31 @@ pub enum Update {
     Finished { id: u64, end: AnswerEnd },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speaker {
+    You,
+    Claude,
+}
+
+/// One message of a conversation.
+#[derive(Clone, Debug)]
+pub struct Turn {
+    pub speaker: Speaker,
+    pub text: String,
+}
+
+/// What the reply is for, which sets how Claude is asked to write it.
+#[derive(Clone, Copy)]
+enum Purpose {
+    /// The card by the search box: the answer first, in a few sentences.
+    Card,
+    /// A chat: as long as the question needs.
+    Chat,
+}
+
 enum Job {
-    Ask { id: u64, question: String },
+    /// Replies to the last of `conversation`, which ends with a message from you.
+    Ask { id: u64, conversation: Vec<Turn>, purpose: Purpose },
     /// Stops the answer in progress, if any.
     Stop,
     /// The saved key was changed or removed: the next question builds a new client.
@@ -93,11 +118,21 @@ impl Answers {
         Self { jobs: job_tx, updates: update_rx, last_id: 0 }
     }
 
-    /// Asks `question`, stopping any answer still in progress; returns the id its
-    /// updates carry.
+    /// Asks `question` for the card, stopping any reply still arriving; returns the id
+    /// its updates carry.
     pub fn ask(&mut self, question: &str) -> u64 {
+        let conversation = vec![Turn { speaker: Speaker::You, text: question.to_string() }];
+        self.send(conversation, Purpose::Card)
+    }
+
+    /// Asks for Claude's reply to a chat that ends with a message from you.
+    pub fn reply_in_chat(&mut self, conversation: Vec<Turn>) -> u64 {
+        self.send(conversation, Purpose::Chat)
+    }
+
+    fn send(&mut self, conversation: Vec<Turn>, purpose: Purpose) -> u64 {
         self.last_id += 1;
-        let _ = self.jobs.send(Job::Ask { id: self.last_id, question: question.to_string() });
+        let _ = self.jobs.send(Job::Ask { id: self.last_id, conversation, purpose });
         self.last_id
     }
 
@@ -126,7 +161,7 @@ async fn run_worker(
         match job {
             Job::Stop => {}
             Job::KeyChanged => client = None,
-            Job::Ask { id, question } => {
+            Job::Ask { id, conversation, purpose } => {
                 let ready = match &client {
                     Some(c) => Ok(c.clone()),
                     None => make_client(test_mode),
@@ -134,7 +169,7 @@ async fn run_worker(
                 match ready {
                     Ok(c) => {
                         client = Some(c.clone());
-                        in_progress = Some(tokio::spawn(answer(c, id, question, updates.clone(), wake.clone())));
+                        in_progress = Some(tokio::spawn(answer(c, id, conversation, purpose, updates.clone(), wake.clone())));
                     }
                     Err(end) => {
                         let _ = updates.send(Update::Finished { id, end });
@@ -177,19 +212,42 @@ fn make_client(test_mode: bool) -> Result<Client, AnswerEnd> {
         .map_err(|error| AnswerEnd::Failed(format!("Couldn't set up the connection to Anthropic: {error}")))
 }
 
-async fn answer(client: Client, id: u64, question: String, updates: mpsc::Sender<Update>, wake: Arc<dyn Fn() + Send + Sync>) {
+async fn answer(
+    client: Client,
+    id: u64,
+    conversation: Vec<Turn>,
+    purpose: Purpose,
+    updates: mpsc::Sender<Update>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
     let send_text = |text: &str| {
         let _ = updates.send(Update::Text { id, text: text.to_string() });
         wake();
     };
-    let end = stream_answer(&client, &question, send_text).await.unwrap_or_else(|end| end);
+    let end = stream_answer(&client, &conversation, purpose, send_text).await.unwrap_or_else(|end| end);
     let _ = updates.send(Update::Finished { id, end });
     wake();
 }
 
-async fn stream_answer(client: &Client, question: &str, mut on_text: impl FnMut(&str)) -> Result<AnswerEnd, AnswerEnd> {
-    let params = MessageCreateParams::new(Model::ClaudeHaiku5_5, [MessageParam::user(question)], MAX_ANSWER_TOKENS)
-        .system(system_prompt())
+async fn stream_answer(
+    client: &Client,
+    conversation: &[Turn],
+    purpose: Purpose,
+    mut on_text: impl FnMut(&str),
+) -> Result<AnswerEnd, AnswerEnd> {
+    let messages: Vec<MessageParam> = conversation
+        .iter()
+        .map(|turn| match turn.speaker {
+            Speaker::You => MessageParam::user(turn.text.clone()),
+            Speaker::Claude => MessageParam::assistant(turn.text.clone()),
+        })
+        .collect();
+    let max_tokens = match purpose {
+        Purpose::Card => MAX_ANSWER_TOKENS,
+        Purpose::Chat => MAX_CHAT_REPLY_TOKENS,
+    };
+    let params = MessageCreateParams::new(Model::ClaudeHaiku5_5, messages, max_tokens)
+        .system(system_prompt(purpose))
         .thinking(ThinkingConfigDisabled::new())
         .output_config(OutputConfig::new().effort(EffortLevel::Low));
     let mut stream = client.messages().create_stream(params).accumulate().await.map_err(describe_call_error)?;
@@ -206,14 +264,21 @@ async fn stream_answer(client: &Client, question: &str, mut on_text: impl FnMut(
     })
 }
 
-fn system_prompt() -> String {
-    format!(
-        "You answer quick questions typed into the search box of a Windows app launcher. \
-         The answer appears in a small card, so give it first, in plain text without Markdown, \
-         in one to three sentences, or a short list when the question asks for steps or several things. \
-         Today is {}.",
-        today()
-    )
+fn system_prompt(purpose: Purpose) -> String {
+    let task = match purpose {
+        Purpose::Card => {
+            "You answer quick questions typed into the search box of a Windows app launcher. \
+             The answer appears in a small card, so give it first, in plain text without Markdown, \
+             in one to three sentences, or a short list when the question asks for steps or several things."
+        }
+        Purpose::Chat => {
+            "You are chatting with the user in a small panel of a Windows app launcher. The chat \
+             began with a question typed into its search box. The panel shows plain text only, so \
+             write without Markdown: no headings, bold or tables, and lists as lines starting with \
+             a hyphen. Be direct, and as brief as the question allows."
+        }
+    };
+    format!("{task} Today is {}.", today())
 }
 
 /// Today's date as "Friday 18 December 2026".

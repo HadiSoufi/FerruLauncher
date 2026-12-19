@@ -21,6 +21,9 @@ pub mod glyph {
     pub const RIGHT: &str = "\u{E76C}";
     pub const DELETE: &str = "\u{E74D}";
     pub const WARNING: &str = "\u{E7BA}";
+    pub const COLOUR: &str = "\u{E790}";
+    pub const CHAT: &str = "\u{E8F2}";
+    pub const SEND: &str = "\u{E724}";
 }
 
 const ICON_FAMILY: &str = "icons";
@@ -129,6 +132,15 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Text drawn on the accent colour: dark on a light accent, white on a dark one.
+    pub fn on_accent(&self) -> Color32 {
+        if brightness([self.accent.r(), self.accent.g(), self.accent.b()]) > 150.0 {
+            Color32::from_rgb(20, 20, 22)
+        } else {
+            Color32::WHITE
+        }
+    }
+
     /// The outline of every glass shape (the capsule, the results panel, the settings
     /// page): `colour`, two points wide at 0.6 strength. egui blends edges in sRGB, so a
     /// one-pixel line on a curve gives off less light, and unevenly, wherever it is split

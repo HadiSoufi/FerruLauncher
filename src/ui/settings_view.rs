@@ -1,159 +1,259 @@
-//! The settings page. Every change is saved and applied as soon as it is made.
+//! The settings page: its pages listed down the left, the chosen page's settings on the
+//! right, in cards of rows. Every change is saved and applied as soon as it is made.
 
-use super::{Action, LauncherApp, search_view::{SHAPE_RADIUS, elided}, theme, theme::glyph};
+use super::{Action, LauncherApp, search_view::SHAPE_RADIUS, theme, theme::glyph};
 use crate::{
     answers::MODEL_NAME,
-    config::{Backdrop, data_dir},
+    config::{AnswerPosition, Backdrop, data_dir},
 };
-use eframe::egui::{self, Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, UiBuilder,
+    pos2, vec2,
+};
 
-const PADDING: f32 = 16.0;
-const SCROLL_HEIGHT: f32 = 470.0;
-/// Settings cards: concentric with the page's corners.
+/// The page's whole height, the same on every page, so switching pages does not resize
+/// the window; a page taller than this scrolls.
+const PAGE_HEIGHT: f32 = 500.0;
+/// Between the page's edge and what is inside it.
+const PADDING: f32 = 12.0;
+const SIDEBAR_WIDTH: f32 = 168.0;
+const SIDEBAR_GAP: f32 = 16.0;
+/// The back button and "Settings" on the left; the page's title on the right.
+const HEADER_HEIGHT: f32 = 44.0;
+const NAV_ROW_HEIGHT: f32 = 36.0;
+/// Cards and sidebar rows: concentric with the page's corners.
 const CARD_RADIUS: u8 = (SHAPE_RADIUS - PADDING) as u8;
+/// Inside a card row, around its text and control.
+const ROW_PADDING: egui::Vec2 = egui::Vec2::new(16.0, 11.0);
+/// Between a row's text and its control.
+const ROW_GAP: f32 = 16.0;
+/// A row is at least this tall inside its padding, so rows with and without a
+/// description line up.
+const ROW_MIN_CONTENT_HEIGHT: f32 = 30.0;
+const SEGMENT_HEIGHT: f32 = 30.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    General,
+    Appearance,
+    Search,
+    Answers,
+    Pinned,
+}
+
+impl Page {
+    const ALL: [Page; 5] = [Page::General, Page::Appearance, Page::Search, Page::Answers, Page::Pinned];
+
+    /// For test mode's state.
+    pub fn name(self) -> &'static str {
+        match self {
+            Page::General => "general",
+            Page::Appearance => "appearance",
+            Page::Search => "search",
+            Page::Answers => "answers",
+            Page::Pinned => "pinned",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Appearance => "Appearance",
+            Page::Search => "Search",
+            Page::Answers => "Answers",
+            Page::Pinned => "Pinned",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Page::General => glyph::SETTINGS,
+            Page::Appearance => glyph::COLOUR,
+            Page::Search => glyph::SEARCH,
+            Page::Answers => glyph::CHAT,
+            Page::Pinned => glyph::PIN,
+        }
+    }
+}
 
 /// Draws the settings view and returns the height it needs, in points.
 pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f32 {
     let ctx = ui.ctx().clone();
     let area = ui.max_rect();
-    // The page's size is known only after its contents are laid out, so its
-    // background goes into a slot reserved beneath them.
-    let background = ui.painter().add(egui::Shape::Noop);
-    let inner = Rect::from_min_size(area.min + vec2(PADDING, PADDING), vec2(area.width() - 2.0 * PADDING, f32::from(u16::MAX)));
-    let mut ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-    let p = app.palette;
+    let page_rect = Rect::from_min_size(area.min, vec2(area.width(), PAGE_HEIGHT));
+    let shape = app.glass_shape(page_rect, SHAPE_RADIUS, app.palette.outline(app.palette.hairline));
+    ui.painter().add(shape);
 
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        actions.push(Action::CloseSettings);
-    }
-
-    // Header: back button and title.
-    let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-    let back_rect = Rect::from_center_size(pos2(header.left() + 20.0, header.center().y), vec2(36.0, 36.0));
-    let back = ui.interact(back_rect, Id::unique("settings-back"), Sense::click()).on_hover_text("Back (Esc)");
-    if back.hovered() {
-        ui.painter().circle_filled(back_rect.center(), 18.0, p.surface_hover);
-    }
-    ui.painter().text(back_rect.center(), Align2::CENTER_CENTER, glyph::BACK, theme::icon(14.0), p.text);
-    ui.painter().text(pos2(back_rect.right() + 10.0, header.center().y), Align2::LEFT_CENTER, "Settings", theme::semibold(20.0), p.text);
-    if back.clicked() {
-        actions.push(Action::CloseSettings);
-    }
-    ui.add_space(8.0);
-
-    let previous = app.config.clone();
-    let scrolled = egui::ScrollArea::vertical().max_height(SCROLL_HEIGHT).auto_shrink([false, true]).show(&mut ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 10.0;
-        appearance_section(app, ui);
-        hotkeys_section(app, ui);
-        search_section(app, ui);
-        answers_section(app, ui, actions);
-        pinned_section(app, ui);
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(format!("Settings are saved to {}", data_dir().join("config.toml").display()))
-                    .font(theme::text(11.0))
-                    .color(p.text_faint),
-            );
-        });
+    let (escape, next_page, previous_page) = ctx.input_mut(|i| {
+        (
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab),
+            i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab),
+        )
     });
+    if escape {
+        actions.push(Action::CloseSettings);
+    }
+    let index = Page::ALL.iter().position(|p| *p == app.settings_page).unwrap_or(0);
+    if next_page {
+        app.settings_page = Page::ALL[(index + 1) % Page::ALL.len()];
+    } else if previous_page {
+        app.settings_page = Page::ALL[(index + Page::ALL.len() - 1) % Page::ALL.len()];
+    }
+
+    let inner = page_rect.shrink(PADDING);
+    let sidebar = Rect::from_min_size(inner.min, vec2(SIDEBAR_WIDTH, inner.height()));
+    draw_sidebar(app, ui, sidebar, actions);
+
+    let content = Rect::from_min_max(pos2(sidebar.right() + SIDEBAR_GAP, inner.top()), inner.max);
+    let p = app.palette;
+    let title_at = pos2(content.left() + 2.0, content.top() + HEADER_HEIGHT / 2.0);
+    ui.painter().text(title_at, Align2::LEFT_CENTER, app.settings_page.title(), theme::semibold(20.0), p.text);
+
+    let body = content.with_min_y(content.top() + HEADER_HEIGHT);
+    let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
+    let previous = app.config.clone();
+    let page = app.settings_page;
+    let scrolled = egui::ScrollArea::vertical()
+        .id_salt(("settings", page.name()))
+        .max_height(body.height())
+        .auto_shrink([false, false])
+        .show(&mut body_ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            match page {
+                Page::General => general_page(app, ui, actions),
+                Page::Appearance => appearance_page(app, ui),
+                Page::Search => search_page(app, ui),
+                Page::Answers => answers_page(app, ui, actions),
+                Page::Pinned => pinned_page(app, ui),
+            }
+        });
     app.note_settings_scroll(scrolled.state.unclamped_offset().y);
     if app.config != previous {
         app.settings_changed(&ctx, &previous);
     }
-    let page = Rect::from_min_max(area.min, pos2(area.right(), ui.min_rect().bottom() + PADDING));
-    let outline = app.palette.outline(app.palette.hairline);
-    let shape = app.glass_shape(page, SHAPE_RADIUS, outline);
-    ui.painter().set(background, shape);
-    page.height()
+    PAGE_HEIGHT
 }
 
-fn section(p: theme::Palette, ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) {
+/// The back button, "Settings", and a row per page.
+fn draw_sidebar(app: &mut LauncherApp, ui: &mut Ui, sidebar: Rect, actions: &mut Vec<Action>) {
+    let p = app.palette;
+    let back_rect = Rect::from_center_size(pos2(sidebar.left() + 18.0, sidebar.top() + HEADER_HEIGHT / 2.0), vec2(32.0, 32.0));
+    let back = ui.interact(back_rect, Id::unique("settings-back"), Sense::click()).on_hover_text("Back");
+    if back.hovered() {
+        ui.painter().circle_filled(back_rect.center(), 16.0, p.surface_hover);
+    }
+    ui.painter().text(back_rect.center(), Align2::CENTER_CENTER, glyph::BACK, theme::icon(13.0), p.text);
+    ui.painter().text(pos2(back_rect.right() + 8.0, back_rect.center().y), Align2::LEFT_CENTER, "Settings", theme::semibold(16.0), p.text);
+    if back.clicked() {
+        actions.push(Action::CloseSettings);
+    }
 
-    egui::Frame::new()
-        .fill(p.surface)
-        .stroke(egui::Stroke::new(1.0, p.hairline))
-        .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(egui::Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(title).font(theme::semibold(14.0)).color(p.text));
-            ui.add_space(4.0);
-            contents(ui);
+    let mut top = sidebar.top() + HEADER_HEIGHT;
+    for page in Page::ALL {
+        let rect = Rect::from_min_size(pos2(sidebar.left(), top), vec2(sidebar.width(), NAV_ROW_HEIGHT));
+        top += NAV_ROW_HEIGHT + 2.0;
+        let response = ui.interact(rect, Id::unique(("settings-page", page.name())), Sense::click());
+        if response.clicked() {
+            app.settings_page = page;
+        }
+        let selected = app.settings_page == page;
+        let fill = if selected {
+            p.selection
+        } else if response.hovered() {
+            p.surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(CARD_RADIUS), fill);
+        if selected {
+            let bar = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 16.0));
+            ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+        }
+        let text_colour = if selected { p.text } else { p.text_muted };
+        ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, page.glyph(), theme::icon(14.0), text_colour);
+        ui.painter().text(pos2(rect.left() + 40.0, rect.center().y), Align2::LEFT_CENTER, page.title(), theme::text(14.0), text_colour);
+    }
+}
+
+fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let p = app.palette;
+    let config = &mut app.config;
+    card(ui, p, |rows| {
+        rows.row("Windows key", Some("Open the launcher by tapping the Windows key on its own."), |ui| {
+            toggle(ui, p, &mut config.hotkeys.tap_windows_key);
         });
-}
-
-/// A setting's name on the left and its control on the right.
-fn setting_row(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
+        rows.row("Alt+Space", Some("Open the launcher with Alt+Space."), |ui| {
+            toggle(ui, p, &mut config.hotkeys.alt_space);
+        });
+        rows.row("Hide when inactive", Some("Close the launcher when you click outside it or switch windows."), |ui| {
+            toggle(ui, p, &mut config.behaviour.hide_when_focus_lost);
+        });
+        rows.row("Start with Windows", Some("Run the launcher when you sign in."), |ui| {
+            toggle(ui, p, &mut config.behaviour.start_with_windows);
+        });
+    });
+    let file = data_dir().join("config.toml").display().to_string();
+    card(ui, p, |rows| {
+        rows.row("Settings file", Some(&file), |ui| {
+            if ui.button("Show in folder").clicked() {
+                actions.push(Action::RevealSettingsFile);
+            }
+        });
     });
 }
 
-fn appearance_section(app: &mut LauncherApp, ui: &mut Ui) {
-    let mut appearance = app.config.appearance.clone();
-    section(app.palette, ui, "Appearance", |ui| {
-        ui.checkbox(&mut appearance.match_windows, "Match Windows colours (light or dark mode, accent colour)");
-        setting_row(ui, "Background", |ui| {
-            // Right-to-left layout: listed last to first.
-            for (kind, label) in [(Backdrop::Solid, "Solid"), (Backdrop::Glass, "Glass")] {
-                ui.selectable_value(&mut appearance.backdrop, kind, label);
-            }
+fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
+    let p = app.palette;
+    let appearance = &mut app.config.appearance;
+    card(ui, p, |rows| {
+        rows.row("Windows colours", Some("Follow the system theme and accent colour."), |ui| {
+            toggle(ui, p, &mut appearance.match_windows);
         });
-        if !appearance.match_windows {
-            setting_row(ui, "Tint colour", |ui| {
-                ui.color_edit_button_srgb(&mut appearance.tint);
-            });
-        }
-        if appearance.backdrop != Backdrop::Solid {
-            setting_row(ui, "Tint strength", |ui| {
-                ui.add(egui::Slider::new(&mut appearance.tint_opacity, 0.0..=1.0).show_value(false));
-            });
-        }
-        if !appearance.match_windows {
-            setting_row(ui, "Accent colour", |ui| {
-                ui.color_edit_button_srgb(&mut appearance.accent);
-            });
-        }
-        setting_row(ui, "Width", |ui| {
+        rows.enabled = !appearance.match_windows;
+        rows.row("Accent colour", None, |ui| {
+            ui.color_edit_button_srgb(&mut appearance.accent);
+        });
+        rows.row("Background colour", None, |ui| {
+            ui.color_edit_button_srgb(&mut appearance.tint);
+        });
+    });
+    card(ui, p, |rows| {
+        rows.row("Background", Some("Glass blurs what is behind the launcher."), |ui| {
+            segmented(ui, p, &mut appearance.backdrop, &[(Backdrop::Glass, "Glass"), (Backdrop::Solid, "Solid")], None);
+        });
+        rows.enabled = appearance.backdrop == Backdrop::Glass;
+        rows.row("Tint", Some("How much colour is laid over the glass."), |ui| {
+            ui.add(
+                egui::Slider::new(&mut appearance.tint_opacity, 0.0..=1.0)
+                    .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+            );
+        });
+    });
+    card(ui, p, |rows| {
+        rows.row("Width", None, |ui| {
             ui.add(egui::Slider::new(&mut appearance.width, 520.0..=1000.0).suffix(" pt").step_by(10.0));
         });
     });
-    app.config.appearance = appearance;
 }
 
-fn hotkeys_section(app: &mut LauncherApp, ui: &mut Ui) {
-    let mut hotkeys = app.config.hotkeys.clone();
-    let mut behaviour = app.config.behaviour.clone();
-    section(app.palette, ui, "Opening and closing", |ui| {
-        ui.checkbox(&mut hotkeys.tap_windows_key, "Tap the Windows key to open");
-        ui.checkbox(&mut hotkeys.alt_space, "Alt+Space opens the launcher");
-        ui.checkbox(&mut behaviour.hide_when_focus_lost, "Hide when another window is clicked");
-        ui.checkbox(&mut behaviour.start_with_windows, "Start with Windows");
-    });
-    app.config.hotkeys = hotkeys;
-    app.config.behaviour = behaviour;
-}
-
-fn search_section(app: &mut LauncherApp, ui: &mut Ui) {
+fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
     let p = app.palette;
-    let mut search = app.config.search.clone();
-    section(app.palette, ui, "Search", |ui| {
-        setting_row(ui, "Results shown", |ui| {
+    let search = &mut app.config.search;
+    card(ui, p, |rows| {
+        rows.row("Results", Some("The most results shown at once."), |ui| {
             ui.add(egui::Slider::new(&mut search.max_results, 3..=20));
         });
-        ui.checkbox(&mut search.everything_enabled, "Search files with Everything");
-        if search.everything_enabled {
-            setting_row(ui, "Everything instance", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut search.everything_instance)
-                        .hint_text("default")
-                        .desired_width(160.0),
-                );
-            });
-            ui.label(egui::RichText::new("Hidden from file results").color(p.text_muted));
+    });
+    card(ui, p, |rows| {
+        rows.row("File search", Some("Find files and folders with Everything."), |ui| {
+            toggle(ui, p, &mut search.everything_enabled);
+        });
+        rows.enabled = search.everything_enabled;
+        rows.row("Everything instance", Some("Leave empty for the default instance."), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
+        });
+        rows.block("Excluded folders", Some("Files in these folders are left out of results."), |ui| {
             let mut remove = None;
             for (index, path) in search.excluded_paths.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -172,9 +272,7 @@ fn search_section(app: &mut LauncherApp, ui: &mut Ui) {
             let mut new_path: String = ui.data_mut(|d| d.get_temp(new_path_id).unwrap_or_default());
             ui.horizontal(|ui| {
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut new_path)
-                        .hint_text("Add a folder, e.g. D:\\Archive\\")
-                        .desired_width(ui.available_width() - 70.0),
+                    egui::TextEdit::singleline(&mut new_path).hint_text("Folder path").desired_width(ui.available_width() - 64.0),
                 );
                 let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (ui.button("Add").clicked() || submitted) && !new_path.trim().is_empty() {
@@ -183,102 +281,284 @@ fn search_section(app: &mut LauncherApp, ui: &mut Ui) {
                 }
             });
             ui.data_mut(|d| d.insert_temp(new_path_id, new_path));
-        }
+        });
     });
-    app.config.search = search;
 }
 
-fn answers_section(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = app.palette;
-    let mut answers = app.config.answers.clone();
     let key_saved = app.api_key_saved;
     let key_error = app.api_key_error.clone();
-    section(p, ui, "Answers from Claude", |ui| {
-        ui.checkbox(&mut answers.enabled, "Answer questions above the search box");
-        if !answers.enabled {
-            return;
-        }
-        ui.checkbox(&mut answers.ask_automatically, "Ask by itself when the search looks like a question (Tab always asks)");
+    let answers = &mut app.config.answers;
+    card(ui, p, |rows| {
+        rows.row("Answers", Some(&format!("Answer questions with {MODEL_NAME}. Click an answer to chat.")), |ui| {
+            toggle(ui, p, &mut answers.enabled);
+        });
+        rows.enabled = answers.enabled;
+        rows.row("Ask automatically", Some("Ask when a search looks like a question. Press Tab to ask about any search."), |ui| {
+            toggle(ui, p, &mut answers.ask_automatically);
+        });
+        rows.block("Position", Some("Where answers appear."), |ui| {
+            let options = [
+                (AnswerPosition::AboveSearch, "Above search"),
+                (AnswerPosition::BetweenSearchAndResults, "Below search"),
+                (AnswerPosition::InsideResults, "In results"),
+                (AnswerPosition::BelowResults, "Below results"),
+            ];
+            segmented(ui, p, &mut answers.position, &options, Some(ui.available_width()));
+        });
+    });
+    card(ui, p, |rows| {
+        rows.enabled = answers.enabled;
         if key_saved {
-            setting_row(ui, "Anthropic API key", |ui| {
-                // Right-to-left layout: listed last to first.
+            rows.row("API key", Some("Saved in Windows Credential Manager."), |ui| {
                 if ui.button("Remove").clicked() {
                     actions.push(Action::RemoveApiKey);
                 }
-                ui.label(egui::RichText::new("Saved").color(p.text_muted));
             });
         } else {
-            let typed_id = Id::unique("typed-api-key");
-            let mut typed: String = ui.data_mut(|d| d.get_temp(typed_id).unwrap_or_default());
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut typed)
-                        .password(true)
-                        .hint_text("Paste an Anthropic API key")
-                        .desired_width(ui.available_width() - 70.0),
-                );
-                let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Save").clicked() || submitted) && !typed.trim().is_empty() {
-                    actions.push(Action::SaveApiKey(std::mem::take(&mut typed)));
+            rows.block("API key", Some("Create a key at platform.claude.com. It is saved in Windows Credential Manager."), |ui| {
+                let typed_id = Id::unique("typed-api-key");
+                let mut typed: String = ui.data_mut(|d| d.get_temp(typed_id).unwrap_or_default());
+                ui.horizontal(|ui| {
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut typed)
+                            .password(true)
+                            .hint_text("sk-ant-api…")
+                            .desired_width(ui.available_width() - 64.0),
+                    );
+                    let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Save").clicked() || submitted) && !typed.trim().is_empty() {
+                        actions.push(Action::SaveApiKey(std::mem::take(&mut typed)));
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(typed_id, typed));
+                if let Some(reason) = &key_error {
+                    ui.label(egui::RichText::new(reason).font(theme::text(12.0)).color(p.warning));
                 }
             });
-            ui.data_mut(|d| d.insert_temp(typed_id, typed));
         }
-        if let Some(reason) = key_error {
-            ui.label(egui::RichText::new(reason).color(p.warning));
-        }
-        ui.label(
-            egui::RichText::new(format!(
-                "{MODEL_NAME} through the Anthropic API. Create a key at platform.claude.com; it is kept in \
-                 Windows Credential Manager. Without one, ANTHROPIC_API_KEY or an `ant auth login` sign-in is used."
-            ))
-            .font(theme::text(12.0))
-            .color(p.text_faint),
-        );
     });
-    app.config.answers = answers;
 }
 
-fn pinned_section(app: &mut LauncherApp, ui: &mut Ui) {
+fn pinned_page(app: &mut LauncherApp, ui: &mut Ui) {
     let p = app.palette;
     let pins = app.config.pinned.clone();
     let mut new_order = pins.clone();
     let mut changed = false;
-    section(app.palette, ui, "Pinned", |ui| {
+    let icons: Vec<Option<TextureId>> = pins.iter().map(|pin| app.icons.get(&pin.target).map(|t| t.id())).collect();
+    card(ui, p, |rows| {
         if pins.is_empty() {
-            ui.label(egui::RichText::new("Nothing pinned yet.").color(p.text_muted));
+            rows.row("No pinned items", Some("Select a result and press Ctrl+P to pin it."), |_| {});
         }
         for (index, pin) in pins.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                if let Some(texture) = app.icons.get(&pin.target) {
-                    ui.painter().image(texture.id(), icon_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+            rows.item(icons[index], &pin.name, |ui| {
+                let icon_button = |ui: &mut Ui, g: &str, tip: &str, enabled: bool| {
+                    ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(g).font(theme::icon(12.0))))
+                        .on_hover_text(tip)
+                        .clicked()
+                };
+                // Right-to-left layout: listed last to first.
+                if icon_button(ui, glyph::UNPIN, "Unpin", true) {
+                    new_order.retain(|p| p.target != pin.target);
+                    changed = true;
                 }
-                let name = elided(ui, &pin.name, theme::text(14.0), p.text, 300.0);
-                ui.label(name);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let icon_button = |ui: &mut Ui, g: &str, tip: &str, enabled: bool| {
-                        ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(g).font(theme::icon(12.0))))
-                            .on_hover_text(tip)
-                            .clicked()
-                    };
-                    if icon_button(ui, glyph::UNPIN, "Unpin", true) {
-                        new_order.retain(|p| p.target != pin.target);
-                        changed = true;
-                    }
-                    if icon_button(ui, glyph::RIGHT, "Move later", index + 1 < pins.len()) {
-                        new_order.swap(index, index + 1);
-                        changed = true;
-                    }
-                    if icon_button(ui, glyph::LEFT, "Move earlier", index > 0) {
-                        new_order.swap(index, index - 1);
-                        changed = true;
-                    }
-                });
+                if icon_button(ui, glyph::RIGHT, "Move right", index + 1 < pins.len()) {
+                    new_order.swap(index, index + 1);
+                    changed = true;
+                }
+                if icon_button(ui, glyph::LEFT, "Move left", index > 0) {
+                    new_order.swap(index, index - 1);
+                    changed = true;
+                }
             });
         }
     });
     if changed {
         app.config.pinned = new_order;
+    }
+}
+
+/// A raised card of setting rows, divided by hairlines.
+fn card(ui: &mut Ui, p: theme::Palette, rows: impl FnOnce(&mut Rows)) {
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.hairline))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            rows(&mut Rows { ui, p, count: 0, enabled: true });
+        });
+}
+
+struct Rows<'a> {
+    ui: &'a mut Ui,
+    p: theme::Palette,
+    count: usize,
+    /// Rows added from here on can be changed; set false for settings that depend on
+    /// one above them being on.
+    enabled: bool,
+}
+
+impl Rows<'_> {
+    /// A setting: its name, and a description under it, on the left; its control on
+    /// the right, centred against the text.
+    fn row(&mut self, title: &str, description: Option<&str>, control: impl FnOnce(&mut Ui)) {
+        self.row_with_icon(None, title, description, control);
+    }
+
+    /// A row led by an icon, such as a pinned item.
+    fn item(&mut self, icon: Option<TextureId>, title: &str, control: impl FnOnce(&mut Ui)) {
+        self.row_with_icon(Some(icon), title, None, control);
+    }
+
+    /// `icon`: None for no icon column; Some(None) for an icon not loaded yet.
+    fn row_with_icon(&mut self, icon: Option<Option<TextureId>>, title: &str, description: Option<&str>, control: impl FnOnce(&mut Ui)) {
+        const ICON_SIZE: f32 = 22.0;
+        self.divider();
+        let (p, enabled) = (self.p, self.enabled);
+        let ui = &mut *self.ui;
+        let width = ui.available_width();
+        // The control is laid out after the text, so the text wraps to the width the
+        // control took last frame.
+        let control_width_id = ui.scope_id().with(("row control width", title));
+        let control_width: f32 = ui.data(|d| d.get_temp(control_width_id)).unwrap_or(120.0);
+        let icon_width = if icon.is_some() { ICON_SIZE + 12.0 } else { 0.0 };
+        let text_width = (width - 2.0 * ROW_PADDING.x - icon_width - control_width - ROW_GAP).max(60.0);
+        let fade = |colour: Color32| if enabled { colour } else { colour.gamma_multiply(0.45) };
+        let title_text = ui.painter().layout(title.to_owned(), theme::text(14.0), fade(p.text), text_width);
+        let description_text =
+            description.map(|d| ui.painter().layout(d.to_owned(), theme::text(12.0), fade(p.text_muted), text_width));
+        let text_height = title_text.size().y + description_text.as_ref().map_or(0.0, |d| 1.0 + d.size().y);
+        let content_height = text_height.max(ROW_MIN_CONTENT_HEIGHT);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, content_height + 2.0 * ROW_PADDING.y), Sense::hover());
+        let inner = rect.shrink2(ROW_PADDING);
+
+        if let Some(icon) = icon {
+            let icon_rect = Rect::from_center_size(pos2(inner.left() + ICON_SIZE / 2.0, inner.center().y), vec2(ICON_SIZE, ICON_SIZE));
+            if let Some(texture) = icon {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                ui.painter().image(texture, icon_rect, uv, fade(Color32::WHITE));
+            }
+        }
+        let text_left = inner.left() + icon_width;
+        let text_top = inner.center().y - text_height / 2.0;
+        let title_height = title_text.size().y;
+        ui.painter().galley(pos2(text_left, text_top), title_text, p.text);
+        if let Some(description_text) = description_text {
+            ui.painter().galley(pos2(text_left, text_top + title_height + 1.0), description_text, p.text_muted);
+        }
+
+        let control_rect = Rect::from_min_max(pos2(text_left + text_width + ROW_GAP, inner.top()), inner.max);
+        let mut control_ui = ui.new_child(UiBuilder::new().max_rect(control_rect).layout(Layout::right_to_left(Align::Center)));
+        if !enabled {
+            control_ui.disable();
+        }
+        control(&mut control_ui);
+        let used = control_ui.min_rect().width();
+        if (used - control_width).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(control_width_id, used));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// A setting whose control is too wide to sit beside its name: name and
+    /// description, with the control under them.
+    fn block(&mut self, title: &str, description: Option<&str>, contents: impl FnOnce(&mut Ui)) {
+        self.divider();
+        let (p, enabled) = (self.p, self.enabled);
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(ROW_PADDING.x as i8, (ROW_PADDING.y + 1.0) as i8))
+            .show(self.ui, |ui| {
+                ui.set_width(ui.available_width());
+                if !enabled {
+                    ui.disable();
+                }
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(egui::RichText::new(title).font(theme::text(14.0)).color(p.text));
+                if let Some(description) = description {
+                    ui.label(egui::RichText::new(description).font(theme::text(12.0)).color(p.text_muted));
+                }
+                ui.add_space(9.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                contents(ui);
+            });
+    }
+
+    fn divider(&mut self) {
+        if self.count > 0 {
+            let (rect, _) = self.ui.allocate_exact_size(vec2(self.ui.available_width(), 1.0), Sense::hover());
+            self.ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, self.p.hairline));
+        }
+        self.count += 1;
+    }
+}
+
+/// An on/off switch.
+fn toggle(ui: &mut Ui, p: theme::Palette, on: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(vec2(40.0, 20.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let (enabled, now_on) = (ui.is_enabled(), *on);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, now_on, ""));
+    let radius = rect.height() / 2.0;
+    let painter = ui.painter();
+    if *on {
+        let fill = if response.hovered() { p.accent.gamma_multiply(0.85) } else { p.accent };
+        painter.rect_filled(rect, CornerRadius::same(radius as u8), fill);
+        painter.circle_filled(pos2(rect.right() - radius, rect.center().y), 6.0, p.on_accent());
+    } else {
+        if response.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(radius as u8), p.surface_hover);
+        }
+        painter.rect_stroke(rect, CornerRadius::same(radius as u8), Stroke::new(1.0, p.text_muted), StrokeKind::Inside);
+        painter.circle_filled(pos2(rect.left() + radius, rect.center().y), 5.0, p.text_muted);
+    }
+    response
+}
+
+/// A pill of choices, one selected. `fill_width`: share that width equally between the
+/// choices; otherwise each is as wide as its label.
+fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: theme::Palette, value: &mut T, options: &[(T, &str)], fill_width: Option<f32>) {
+    const INSET: f32 = 3.0;
+    const LABEL_PADDING: f32 = 14.0;
+    let font = theme::text(13.0);
+    let widths: Vec<f32> = match fill_width {
+        Some(width) => vec![(width - 2.0 * INSET) / options.len() as f32; options.len()],
+        None => options
+            .iter()
+            .map(|(_, label)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), p.text).size().x + 2.0 * LABEL_PADDING)
+            .collect(),
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * INSET, SEGMENT_HEIGHT), Sense::hover());
+    let radius = CornerRadius::same((SEGMENT_HEIGHT / 2.0) as u8);
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.hairline), StrokeKind::Inside);
+
+    let mut segments = Vec::with_capacity(options.len());
+    let mut left = rect.left() + INSET;
+    for (index, width) in widths.iter().enumerate() {
+        let segment = Rect::from_min_size(pos2(left, rect.top() + INSET), vec2(*width, SEGMENT_HEIGHT - 2.0 * INSET));
+        left += width;
+        let response = ui.interact(segment, ui.scope_id().with(("segment", index)), Sense::click());
+        if response.clicked() {
+            *value = options[index].0;
+        }
+        segments.push((segment, response.hovered()));
+    }
+    let inner_radius = CornerRadius::same(((SEGMENT_HEIGHT - 2.0 * INSET) / 2.0) as u8);
+    for ((segment, hovered), (option, label)) in segments.into_iter().zip(options) {
+        let selected = *value == *option;
+        let (fill, text) = if selected {
+            (p.accent, p.on_accent())
+        } else if hovered {
+            (p.surface_hover, p.text)
+        } else {
+            (Color32::TRANSPARENT, p.text_muted)
+        };
+        ui.painter().rect_filled(segment, inner_radius, fill);
+        ui.painter().text(segment.center(), Align2::CENTER_CENTER, *label, font.clone(), text);
     }
 }
