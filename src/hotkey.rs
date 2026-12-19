@@ -46,6 +46,12 @@ const COMBINATION_HOTKEY_ID: i32 = 1;
 const RELOAD_SHORTCUT_MESSAGE: u32 = WM_APP + 1;
 const START_RECORDING_MESSAGE: u32 = WM_APP + 2;
 const STOP_RECORDING_MESSAGE: u32 = WM_APP + 3;
+/// Posted by the hook to its own thread, which raises the toggle once the hook has
+/// answered: raising it wakes egui, which can wait on a lock the UI thread holds.
+const TAP_TOGGLE_MESSAGE: u32 = WM_APP + 4;
+/// A hook call that took this long may have run past Windows' limit, after which Windows
+/// passes the key on whatever the hook answers.
+const SLOW_HOOK_MS: u128 = 20;
 /// How often the keyboard hook is put back. Windows removes a low-level hook, without
 /// telling it, when a call to it does not return in time (LowLevelHooksTimeout), which
 /// heavy load alone can cause.
@@ -55,6 +61,9 @@ const LATE_HOOK_MS: u32 = 30;
 
 static SHORTCUT: Mutex<Option<Shortcut>> = Mutex::new(None);
 static KEEP_START_CLOSED: AtomicBool = AtomicBool::new(false);
+/// A Windows key is physically down, as the hook saw it. GetAsyncKeyState misses a press
+/// the hook swallowed.
+static WINDOWS_KEY_HELD: AtomicBool = AtomicBool::new(false);
 /// Windows refused the combination: another program, or Windows itself, has it.
 static REGISTRATION_FAILED: AtomicBool = AtomicBool::new(false);
 static HOTKEY_THREAD: MessageThread = MessageThread::new();
@@ -63,7 +72,6 @@ static RECORDING_OUTCOME: Mailbox<RecordingOutcome> = Mailbox::new();
 thread_local! {
     static DETECTOR: RefCell<Option<TapDetector>> = const { RefCell::new(None) };
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
-    static WINDOWS_KEY_HELD: Cell<bool> = const { Cell::new(false) };
     static WIN_PRESS: Cell<WinPress> = const { Cell::new(WinPress::Up) };
 }
 
@@ -181,7 +189,7 @@ fn watch_for_tap(vk: u16, down: bool, held_back: bool) -> Option<LRESULT> {
                 if kept_from_windows && !held_back {
                     release_without_effect(vk);
                 }
-                signal::request_toggle(ToggleSource::ShortcutTap);
+                HOTKEY_THREAD.post(TAP_TOGGLE_MESSAGE);
                 let kept = match key {
                     _ if held_back => "; Windows never saw it",
                     Modifier::Win => "; Start kept shut",
@@ -205,7 +213,22 @@ fn watch_for_tap(vk: u16, down: bool, held_back: bool) -> Option<LRESULT> {
     })
 }
 
+/// Whether the hook has seen a Windows key go down and not yet come up.
+pub fn windows_key_held() -> bool {
+    WINDOWS_KEY_HELD.load(Ordering::Relaxed)
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let started = Instant::now();
+    let answer = unsafe { answer_key_event(code, wparam, lparam) };
+    let took = started.elapsed().as_millis();
+    if took >= SLOW_HOOK_MS {
+        event_log::write(format_args!("keyboard hook took {took} ms to answer a key event"));
+    }
+    answer
+}
+
+unsafe fn answer_key_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
@@ -222,7 +245,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 let what = if down { "press" } else { "release" };
                 event_log::write(format_args!("keyboard hook reached a Windows key {what} {late_ms} ms after it happened"));
             }
-            if windows_key && down && !WINDOWS_KEY_HELD.replace(true) {
+            let was_held = windows_key && WINDOWS_KEY_HELD.swap(down, Ordering::Relaxed);
+            if windows_key && down && !was_held {
                 let front = unsafe { GetForegroundWindow() }.0 as isize;
                 event_log::write_later(move || {
                     format!("Windows key down; {} in front", event_log::describe_window(HWND(front as *mut _)))
@@ -233,7 +257,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     KeyDecision::PassOn => {}
                     KeyDecision::Swallow => return LRESULT(1),
                     KeyDecision::ReleaseWithoutEffect => {
-                        WINDOWS_KEY_HELD.set(false);
                         release_without_effect(vk);
                         return LRESULT(1);
                     }
@@ -241,18 +264,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             } else {
                 let held_back = hold_back_windows_key(info, down);
                 if let Some(swallowed) = watch_for_tap(vk, down, held_back) {
-                    WINDOWS_KEY_HELD.set(false);
                     return swallowed;
                 }
                 if held_back {
-                    if windows_key && !down {
-                        WINDOWS_KEY_HELD.set(false);
-                    }
                     return LRESULT(1);
                 }
             }
             if windows_key && !down {
-                WINDOWS_KEY_HELD.set(false);
                 // `dismiss` ignores windows coming to the front while a Windows key is down.
                 dismiss::recheck_front_window();
             }
@@ -305,6 +323,7 @@ pub fn spawn(hotkeys: &Hotkeys) {
                             signal::request_toggle(ToggleSource::ShortcutCombination);
                         }
                     }
+                    TAP_TOGGLE_MESSAGE => signal::request_toggle(ToggleSource::ShortcutTap),
                     WM_TIMER => hook = reinstall_keyboard_hook(hook),
                     RELOAD_SHORTCUT_MESSAGE => register_combination(),
                     START_RECORDING_MESSAGE => RECORDER.with(|r| *r.borrow_mut() = Some(Recorder::default())),

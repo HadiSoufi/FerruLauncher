@@ -118,7 +118,10 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
     let title_at = pos2(content.left() + 2.0, content.top() + PAGE_HEADER_HEIGHT / 2.0 + slide);
     title_painter.text(title_at, Align2::LEFT_CENTER, app.settings_page.title(), theme::semibold(20.0), p.text);
 
-    let body = content.with_min_y(content.top() + PAGE_HEADER_HEIGHT);
+    // The scroll bar floats over the right edge of the scrolled area, so the area reaches
+    // past the cards into the margin.
+    const SCROLL_BAR_ROOM: f32 = 9.0;
+    let body = content.with_min_y(content.top() + PAGE_HEADER_HEIGHT).with_max_x(content.right() + SCROLL_BAR_ROOM);
     let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body.translate(vec2(0.0, slide))).layout(Layout::top_down(Align::Min)));
     body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
     body_ui.multiply_opacity(entrance);
@@ -129,14 +132,17 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
         .max_height(body.height())
         .auto_shrink([false, false])
         .show(&mut body_ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 12.0;
-            match page {
-                Page::General => general_page(app, ui, actions),
-                Page::Appearance => appearance_page(app, ui),
-                Page::Search => search_page(app, ui),
-                Page::Answers => answers_page(app, ui, actions),
-                Page::Pinned => pinned_page(app, ui, actions),
-            }
+            egui::Frame::new().inner_margin(egui::Margin { right: SCROLL_BAR_ROOM as i8, ..Default::default() }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 12.0;
+                match page {
+                    Page::General => general_page(app, ui, actions),
+                    Page::Appearance => appearance_page(app, ui),
+                    Page::Search => search_page(app, ui),
+                    Page::Answers => answers_page(app, ui, actions),
+                    Page::Pinned => pinned_page(app, ui, actions),
+                }
+            });
         });
     app.note_settings_scroll(scrolled.state.unclamped_offset().y);
     if app.config != previous {
@@ -339,7 +345,7 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     const MODEL_FIELD_WIDTH: f32 = 230.0;
     const FIELD_HEIGHT: f32 = 28.0;
     let p = app.palette;
-    let key_saved = app.api_key_saved;
+    let key_saved = app.saved_keys.contains(&app.config.answers.source.provider);
     let key_error = app.api_key_error.clone();
     let answers = &mut app.config.answers;
     card(ui, p, |rows| {

@@ -51,14 +51,14 @@ pub fn highlight(p: Palette, row: Rect, radius: u8, lag: f32) -> egui::Shape {
 
 /// A button with a label, its fill easing in under the pointer and darkening while pressed.
 pub fn button(ui: &mut Ui, p: Palette, label: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), theme::text(14.0), p.text);
-    let size = vec2(galley.size().x + 24.0, 30.0);
+    let width = ui.painter().layout_no_wrap(label.to_owned(), theme::text(14.0), p.text).size().x;
+    let size = vec2(width + 24.0, 30.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     let fill = pressable_fill(ui, p, &response);
     let painter = ui.painter();
     painter.rect(rect, CONTROL_RADIUS, fill, Stroke::new(1.0, p.hairline), StrokeKind::Inside);
-    painter.galley(rect.center() - galley.size() / 2.0, galley, p.text);
+    centered_text(painter, rect.center(), label, &theme::text(14.0), p.text);
     response
 }
 
@@ -115,6 +115,25 @@ pub fn toggle(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
 
 /// A pill of choices, one selected. `fill_width`: share that width equally between the
 /// choices; otherwise each is as wide as its label.
+/// Draws one line of text with its capital letters centered on `center`. Egui centers
+/// the line box, which leaves room below the baseline, so the letters sit low.
+pub fn centered_text(painter: &egui::Painter, center: Pos2, text: &str, font: &egui::FontId, color: egui::Color32) {
+    let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    let pixels = painter.ctx().pixels_per_point();
+    let top = ((center.y - capital_middle(painter, font)) * pixels).round() / pixels;
+    painter.galley(pos2(center.x - galley.size().x / 2.0, top), galley, color);
+}
+
+/// How far below the top of a line of `font` the middle of a capital letter is, from the
+/// ink of a laid-out "H".
+fn capital_middle(painter: &egui::Painter, font: &egui::FontId) -> f32 {
+    let galley = painter.layout_no_wrap("H".to_owned(), font.clone(), egui::Color32::WHITE);
+    let Some((row, glyph)) = galley.rows.first().and_then(|row| Some((row, row.row.glyphs.first()?))) else {
+        return galley.size().y / 2.0;
+    };
+    row.pos.y + glyph.pos.y + glyph.uv_rect.offset.y + glyph.uv_rect.size.y / 2.0
+}
+
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: Palette, value: &mut T, options: &[(T, &str)], fill_width: Option<f32>) {
     const HEIGHT: f32 = 30.0;
     const INSET: f32 = 3.0;
@@ -155,7 +174,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: Palette, value: &mut T, op
     for ((segment, response), (option, label)) in segments.iter().zip(options) {
         let chosen = motion::switch(&ctx, response.id.with("chosen"), *value == *option, motion::QUICK);
         let resting = p.text_muted.lerp_to_gamma(p.text, motion::hover(&ctx, response));
-        ui.painter().text(segment.center(), Align2::CENTER_CENTER, *label, font.clone(), resting.lerp_to_gamma(p.on_accent(), chosen));
+        centered_text(ui.painter(), segment.center(), label, &font, resting.lerp_to_gamma(p.on_accent(), chosen));
     }
 }
 

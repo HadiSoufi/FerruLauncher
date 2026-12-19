@@ -467,7 +467,8 @@ pub fn take_focus(hwnd: HWND, allow_alt: bool) -> FocusResult {
 /// Whether either Windows key is down now.
 pub fn windows_key_is_down() -> bool {
     // The high bit (a negative value) means the key is down now.
-    unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 }
+    crate::hotkey::windows_key_held()
+        || unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 }
 }
 
 /// The colour egui clears the window to, so the backdrop shows through.

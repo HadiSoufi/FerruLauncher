@@ -13,7 +13,7 @@ mod widgets;
 pub use test_mode::TestMode;
 
 use crate::{
-    answers::{self, AnswerEnd, Answers, Update as AnswerUpdate},
+    answers::{self, AnswerEnd, Answers, Provider, Update as AnswerUpdate},
     api_key,
     config::{self, AnswerPosition, Backdrop, Config, LaunchHistory, LaunchTarget},
     file_search::{FileSearch, SearchOutcome},
@@ -82,6 +82,11 @@ impl ActiveShape {
 const ENTRANCE_RISE: f32 = 8.0;
 /// How faded in a view starts when switched to from another (from nothing on showing).
 const VIEW_SWITCH_START: f32 = 0.35;
+
+/// The answer providers with a saved key.
+fn saved_keys() -> Vec<Provider> {
+    Provider::ALL.into_iter().filter(|provider| api_key::read(*provider).is_some()).collect()
+}
 
 fn entrance_id() -> egui::Id {
     egui::Id::unique("view entrance")
@@ -226,7 +231,8 @@ pub struct LauncherApp {
     /// until a key is saved. Tab still asks, and shows what is missing.
     no_key_found: bool,
     /// Whether a key is saved in Credential Manager; read on showing and after changes.
-    pub api_key_saved: bool,
+    /// The answer providers with a key saved in Credential Manager.
+    pub saved_keys: Vec<Provider>,
     /// Why the last attempt to save a key failed.
     pub api_key_error: Option<String>,
     /// The pin being dragged on the Pinned settings page.
@@ -307,7 +313,7 @@ impl LauncherApp {
             answered: HashMap::new(),
             query_changed_at: Instant::now(),
             no_key_found: false,
-            api_key_saved: api_key::read(config.answers.source.provider).is_some(),
+            saved_keys: saved_keys(),
             api_key_error: None,
             recording_shortcut: false,
             dragged_pin: None,
@@ -410,7 +416,7 @@ impl LauncherApp {
         self.focus_query_next_frame = true;
         self.pointer_at_show = None;
         self.pointer_moved_since_shown = false;
-        self.api_key_saved = self.provider_key().is_some();
+        self.saved_keys = saved_keys();
     }
 
     fn hide(&mut self, ctx: &egui::Context, reason: &str) {
@@ -706,7 +712,7 @@ impl LauncherApp {
             }
             Action::SaveApiKey(key) => match api_key::save(self.config.answers.source.provider, key.trim()) {
                 Ok(()) => {
-                    self.api_key_saved = self.provider_key().is_some();
+                    self.saved_keys = saved_keys();
                     self.api_key_error = None;
                     self.no_key_found = false;
                     self.answers.reconfigure(self.config.answers.source.clone());
@@ -721,7 +727,7 @@ impl LauncherApp {
             }
             Action::RemoveApiKey => {
                 api_key::remove(self.config.answers.source.provider);
-                self.api_key_saved = self.provider_key().is_some();
+                self.saved_keys = saved_keys();
                 self.answers.reconfigure(self.config.answers.source.clone());
             }
             Action::RecordShortcut => {
@@ -776,11 +782,6 @@ impl LauncherApp {
         }
     }
 
-    /// The key saved for the answer provider.
-    fn provider_key(&self) -> Option<String> {
-        api_key::read(self.config.answers.source.provider)
-    }
-
     /// Re-applies settings that live outside the config file.
     pub fn settings_changed(&mut self, ctx: &egui::Context, previous: &Config) {
         let width_gained = self.config.appearance.width - previous.appearance.width;
@@ -811,7 +812,7 @@ impl LauncherApp {
         }
         if self.config.answers.source != previous.answers.source {
             self.answers.reconfigure(self.config.answers.source.clone());
-            self.api_key_saved = self.provider_key().is_some();
+            self.saved_keys = saved_keys();
             self.api_key_error = None;
             self.no_key_found = false;
             self.answered.clear();
