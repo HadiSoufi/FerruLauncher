@@ -1,7 +1,7 @@
 //! The settings page: its pages listed down the left, the chosen page's settings on the
 //! right, in cards of rows. Every change is saved and applied as soon as it is made.
 
-use super::{Action, LauncherApp, search_view::SHAPE_RADIUS, theme, theme::glyph};
+use super::{Action, LauncherApp, ViewHeight, motion, search_view::SHAPE_RADIUS, theme, theme::glyph};
 use crate::{
     answers::MODEL_NAME,
     config::{AnswerPosition, Backdrop, data_dir},
@@ -33,6 +33,9 @@ const ROW_GAP: f32 = 16.0;
 /// description line up.
 const ROW_MIN_CONTENT_HEIGHT: f32 = 30.0;
 const SEGMENT_HEIGHT: f32 = 30.0;
+/// How far a page's contents slide as it appears, in points: up when moving down the
+/// list of pages, down when moving up it.
+const PAGE_SLIDE: f32 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -78,8 +81,8 @@ impl Page {
     }
 }
 
-/// Draws the settings view and returns the height it needs, in points.
-pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f32 {
+/// Draws the settings view and returns its height.
+pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> ViewHeight {
     let ctx = ui.ctx().clone();
     let area = ui.max_rect();
     let page_rect = Rect::from_min_size(area.min, vec2(area.width(), PAGE_HEIGHT));
@@ -114,11 +117,16 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
 
     let content = Rect::from_min_max(pos2(sidebar.right() + SIDEBAR_GAP, inner.top()), inner.max);
     let p = app.palette;
-    let title_at = pos2(content.left() + 2.0, content.top() + HEADER_HEIGHT / 2.0);
-    ui.painter().text(title_at, Align2::LEFT_CENTER, app.settings_page.title(), theme::semibold(20.0), p.text);
+    let (entrance, slide) = page_entrance(&ctx, app.settings_page);
+    let mut title_painter = ui.painter().clone();
+    title_painter.multiply_opacity(entrance);
+    let title_at = pos2(content.left() + 2.0, content.top() + HEADER_HEIGHT / 2.0 + slide);
+    title_painter.text(title_at, Align2::LEFT_CENTER, app.settings_page.title(), theme::semibold(20.0), p.text);
 
     let body = content.with_min_y(content.top() + HEADER_HEIGHT);
-    let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
+    let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body.translate(vec2(0.0, slide))).layout(Layout::top_down(Align::Min)));
+    body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
+    body_ui.multiply_opacity(entrance);
     let previous = app.config.clone();
     let page = app.settings_page;
     let scrolled = egui::ScrollArea::vertical()
@@ -139,7 +147,26 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     if app.config != previous {
         app.settings_changed(&ctx, &previous);
     }
-    PAGE_HEIGHT
+    ViewHeight::fixed(PAGE_HEIGHT)
+}
+
+/// How far the page has faded in since it was switched to, from 0 to 1, and how far its
+/// contents are still to slide, in points.
+fn page_entrance(ctx: &egui::Context, page: Page) -> (f32, f32) {
+    let id = Id::unique("settings page entrance");
+    let index = Page::ALL.iter().position(|p| *p == page).unwrap_or(0);
+    let drawn: Option<usize> = ctx.data(|d| d.get_temp(id.with("page drawn")));
+    if drawn != Some(index) {
+        ctx.data_mut(|d| d.insert_temp(id.with("page drawn"), index));
+        if let Some(before) = drawn {
+            let direction: f32 = if index > before { 1.0 } else { -1.0 };
+            ctx.data_mut(|d| d.insert_temp(id.with("direction"), direction));
+            motion::set(ctx, id, 0.0);
+        }
+    }
+    let entrance = motion::ease(ctx, id, 1.0, motion::NORMAL);
+    let direction: f32 = ctx.data(|d| d.get_temp(id.with("direction"))).unwrap_or(1.0);
+    (entrance, (1.0 - entrance) * PAGE_SLIDE * direction)
 }
 
 /// The back button, "Settings", and a row per page.
@@ -147,15 +174,17 @@ fn draw_sidebar(app: &mut LauncherApp, ui: &mut Ui, sidebar: Rect, actions: &mut
     let p = app.palette;
     let back_rect = Rect::from_center_size(pos2(sidebar.left() + 18.0, sidebar.top() + HEADER_HEIGHT / 2.0), vec2(32.0, 32.0));
     let back = ui.interact(back_rect, Id::unique("settings-back"), Sense::click()).on_hover_text("Back");
-    if back.hovered() {
-        ui.painter().circle_filled(back_rect.center(), 16.0, p.surface_hover);
-    }
+    ui.painter().circle_filled(back_rect.center(), 16.0, p.surface_hover.gamma_multiply(motion::hover(ui.ctx(), &back)));
     ui.painter().text(back_rect.center(), Align2::CENTER_CENTER, glyph::BACK, theme::icon(13.0), p.text);
     ui.painter().text(pos2(back_rect.right() + 8.0, back_rect.center().y), Align2::LEFT_CENTER, "Settings", theme::semibold(16.0), p.text);
     if back.clicked() {
         actions.push(Action::CloseSettings);
     }
 
+    // The highlight slides to the chosen page, beneath the rows.
+    let highlight = ui.painter().add(egui::Shape::Noop);
+    let mut selected_rect = None;
+    let ctx = ui.ctx().clone();
     let mut top = sidebar.top() + HEADER_HEIGHT;
     for page in Page::ALL {
         let rect = Rect::from_min_size(pos2(sidebar.left(), top), vec2(sidebar.width(), NAV_ROW_HEIGHT));
@@ -165,21 +194,27 @@ fn draw_sidebar(app: &mut LauncherApp, ui: &mut Ui, sidebar: Rect, actions: &mut
             app.settings_page = page;
         }
         let selected = app.settings_page == page;
-        let fill = if selected {
-            p.selection
-        } else if response.hovered() {
-            p.surface_hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(CARD_RADIUS), fill);
         if selected {
-            let bar = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 16.0));
-            ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+            selected_rect = Some(rect);
+        } else {
+            ui.painter().rect_filled(rect, CornerRadius::same(CARD_RADIUS), p.surface_hover.gamma_multiply(motion::hover(&ctx, &response)));
         }
-        let text_colour = if selected { p.text } else { p.text_muted };
+        let chosen = motion::switch(&ctx, response.id.with("chosen"), selected, motion::QUICK);
+        let text_colour = p.text_muted.lerp_to_gamma(p.text, chosen);
         ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, page.glyph(), theme::icon(14.0), text_colour);
         ui.painter().text(pos2(rect.left() + 40.0, rect.center().y), Align2::LEFT_CENTER, page.title(), theme::text(14.0), text_colour);
+    }
+    if let Some(target) = selected_rect {
+        let top = motion::ease(&ctx, Id::unique("settings page highlight"), target.top(), motion::QUICK);
+        let rect = Rect::from_min_size(pos2(target.left(), top), target.size());
+        let bar = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 16.0));
+        ui.painter().set(
+            highlight,
+            egui::Shape::Vec(vec![
+                egui::Shape::rect_filled(rect, CornerRadius::same(CARD_RADIUS), p.selection),
+                egui::Shape::rect_filled(bar, CornerRadius::same(2), p.accent),
+            ]),
+        );
     }
 }
 
@@ -234,24 +269,26 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
         rows.row("Windows colours", Some("Match the system theme and accent colour"), |ui| {
             toggle(ui, p, &mut appearance.match_windows);
         });
-        rows.enabled = !appearance.match_windows;
-        rows.row("Accent colour", None, |ui| {
-            ui.color_edit_button_srgb(&mut appearance.accent);
-        });
-        rows.row("Background colour", None, |ui| {
-            ui.color_edit_button_srgb(&mut appearance.tint);
+        rows.shown_when(!appearance.match_windows, |rows| {
+            rows.row("Accent colour", None, |ui| {
+                ui.color_edit_button_srgb(&mut appearance.accent);
+            });
+            rows.row("Background colour", None, |ui| {
+                ui.color_edit_button_srgb(&mut appearance.tint);
+            });
         });
     });
     card(ui, p, |rows| {
         rows.row("Background", None, |ui| {
             segmented(ui, p, &mut appearance.backdrop, &[(Backdrop::Glass, "Glass"), (Backdrop::Solid, "Solid")], None);
         });
-        rows.enabled = appearance.backdrop == Backdrop::Glass;
-        rows.row("Tint opacity", None, |ui| {
-            ui.add(
-                egui::Slider::new(&mut appearance.tint_opacity, 0.0..=1.0)
-                    .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
-            );
+        rows.shown_when(appearance.backdrop == Backdrop::Glass, |rows| {
+            rows.row("Tint opacity", None, |ui| {
+                ui.add(
+                    egui::Slider::new(&mut appearance.tint_opacity, 0.0..=1.0)
+                        .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                );
+            });
         });
     });
     card(ui, p, |rows| {
@@ -283,38 +320,39 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
         rows.row("File search", None, |ui| {
             toggle(ui, p, &mut search.everything_enabled);
         });
-        rows.enabled = search.everything_enabled;
-        rows.row("Everything instance", None, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
-        });
-        rows.block("Excluded folders", None, |ui| {
-            let new_path_id = Id::unique("new-excluded-path");
-            let mut new_path: String = ui.data_mut(|d| d.get_temp(new_path_id).unwrap_or_default());
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut new_path).hint_text("Folder path").desired_width(ui.available_width() - 64.0),
-                );
-                let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Add").clicked() || submitted) && !new_path.trim().is_empty() {
-                    search.excluded_paths.insert(0, new_path.trim().to_string());
-                    new_path.clear();
+        rows.shown_when(search.everything_enabled, |rows| {
+            rows.row("Everything instance", None, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
+            });
+            rows.block("Excluded folders", None, |ui| {
+                let new_path_id = Id::unique("new-excluded-path");
+                let mut new_path: String = ui.data_mut(|d| d.get_temp(new_path_id).unwrap_or_default());
+                ui.horizontal(|ui| {
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut new_path).hint_text("Folder path").desired_width(ui.available_width() - 64.0),
+                    );
+                    let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Add").clicked() || submitted) && !new_path.trim().is_empty() {
+                        search.excluded_paths.insert(0, new_path.trim().to_string());
+                        new_path.clear();
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(new_path_id, new_path));
+                let mut remove = None;
+                for (index, path) in search.excluded_paths.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(path).font(theme::text(13.0)));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(egui::RichText::new(glyph::DELETE).font(theme::icon(12.0))).on_hover_text("Remove").clicked() {
+                                remove = Some(index);
+                            }
+                        });
+                    });
+                }
+                if let Some(index) = remove {
+                    search.excluded_paths.remove(index);
                 }
             });
-            ui.data_mut(|d| d.insert_temp(new_path_id, new_path));
-            let mut remove = None;
-            for (index, path) in search.excluded_paths.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(path).font(theme::text(13.0)));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(egui::RichText::new(glyph::DELETE).font(theme::icon(12.0))).on_hover_text("Remove").clicked() {
-                            remove = Some(index);
-                        }
-                    });
-                });
-            }
-            if let Some(index) = remove {
-                search.excluded_paths.remove(index);
-            }
         });
     });
 }
@@ -328,22 +366,22 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         rows.row("Answers", Detail::Text(&format!("Quick answers from {MODEL_NAME}")), |ui| {
             toggle(ui, p, &mut answers.enabled);
         });
-        rows.enabled = answers.enabled;
-        rows.row("Ask automatically", Some("When a search looks like a question; Tab asks for any search"), |ui| {
-            toggle(ui, p, &mut answers.ask_automatically);
-        });
-        rows.block("Position", None, |ui| {
-            let options = [
-                (AnswerPosition::AboveSearch, "Above search"),
-                (AnswerPosition::BetweenSearchAndResults, "Below search"),
-                (AnswerPosition::InsideResults, "In results"),
-                (AnswerPosition::BelowResults, "Below results"),
-            ];
-            segmented(ui, p, &mut answers.position, &options, Some(ui.available_width()));
+        rows.shown_when(answers.enabled, |rows| {
+            rows.row("Ask automatically", Some("When a search looks like a question; Tab asks for any search"), |ui| {
+                toggle(ui, p, &mut answers.ask_automatically);
+            });
+            rows.block("Position", None, |ui| {
+                let options = [
+                    (AnswerPosition::AboveSearch, "Above search"),
+                    (AnswerPosition::BetweenSearchAndResults, "Below search"),
+                    (AnswerPosition::InsideResults, "In results"),
+                    (AnswerPosition::BelowResults, "Below results"),
+                ];
+                segmented(ui, p, &mut answers.position, &options, Some(ui.available_width()));
+            });
         });
     });
-    card(ui, p, |rows| {
-        rows.enabled = answers.enabled;
+    fold(ui, Id::unique("api key card"), answers.enabled, |ui| card(ui, p, |rows| {
         if key_saved {
             rows.row("API key", Some("Stored in Windows Credential Manager"), |ui| {
                 if ui.button("Remove").clicked() {
@@ -372,7 +410,7 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
             });
         }
-    });
+    }));
 }
 
 fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -382,7 +420,7 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let mut new_order = pins.clone();
     let mut changed = false;
     let icons: Vec<Option<TextureId>> = pins.iter().map(|pin| app.icons.get(&pin.target).map(|t| t.id())).collect();
-    card(ui, p, |rows| {
+    card(ui, p, |rows| rows.shown_when(true, |rows| {
         if pins.is_empty() {
             rows.row("No pins", Some("Search above, or press Ctrl+P on a search result"), |_| {});
         }
@@ -408,7 +446,7 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
             });
         }
-    });
+    }));
     if changed {
         app.config.pinned = new_order;
     }
@@ -450,18 +488,20 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             field.request_focus();
         }
         rows.count = 1;
-        for (item, icon, pinned) in &results {
-            rows.row_with_icon(Some(*icon), &item.title, Detail::Path(&item.subtitle), None, |ui| {
-                if *pinned {
-                    ui.add_enabled(false, egui::Button::new("Pinned"));
-                } else if ui.button("Pin").clicked() {
-                    actions.push(Action::TogglePin { name: item.title.clone(), target: item.target.clone() });
-                }
-            });
-        }
-        if searching && results.is_empty() {
-            rows.row("No results", None, |_| {});
-        }
+        rows.shown_when(searching, |rows| {
+            for (item, icon, pinned) in &results {
+                rows.row_with_icon(Some(*icon), &item.title, Detail::Path(&item.subtitle), None, |ui| {
+                    if *pinned {
+                        ui.add_enabled(false, egui::Button::new("Pinned"));
+                    } else if ui.button("Pin").clicked() {
+                        actions.push(Action::TogglePin { name: item.title.clone(), target: item.target.clone() });
+                    }
+                });
+            }
+            if results.is_empty() {
+                rows.row("No results", None, |_| {});
+            }
+        });
     });
 }
 
@@ -488,8 +528,37 @@ fn card(ui: &mut Ui, p: theme::Palette, rows: impl FnOnce(&mut Rows)) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            rows(&mut Rows { ui, p, id, count: 0, enabled: true });
+            rows(&mut Rows { ui, p, id, count: 0 });
         });
+}
+
+/// Contents that apply only while `shown`: they fold away when it turns false and open
+/// again when it turns true. Their height eases to a new one when it changes.
+fn fold<R>(ui: &mut Ui, id: Id, shown: bool, contents: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let ctx = ui.ctx().clone();
+    let open = motion::switch(&ctx, id.with("open"), shown, motion::NORMAL);
+    if open == 0.0 {
+        return None;
+    }
+    let width = ui.available_width();
+    let top_left = ui.cursor().min;
+    // Before they are first measured, contents that are opening are hidden for a frame.
+    let shown_height = match motion::shown_height(&ctx, id) {
+        Some(height) => Some(height * open),
+        None if open < 1.0 => Some(0.0),
+        None => None,
+    };
+    let space = Rect::from_min_size(top_left, vec2(width, f32::from(u16::MAX)));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(space).layout(Layout::top_down(Align::Min)));
+    if let Some(height) = shown_height {
+        child.set_clip_rect(Rect::from_min_size(top_left, vec2(width, height)).intersect(ui.clip_rect()));
+    }
+    child.multiply_opacity(open);
+    let result = contents(&mut child);
+    let full_height = child.min_rect().height();
+    motion::measure(&ctx, id, full_height);
+    ui.allocate_exact_size(vec2(width, shown_height.unwrap_or(full_height)), Sense::hover());
+    Some(result)
 }
 
 /// The line under a row's name.
@@ -515,12 +584,24 @@ struct Rows<'a> {
     id: Id,
     /// Rows so far, the divider before this one counted.
     count: usize,
-    /// Rows added from here on can be changed; set false for settings that depend on
-    /// one above them being on.
-    enabled: bool,
 }
 
 impl Rows<'_> {
+    /// Rows that apply only while `shown`, such as settings that depend on the one above
+    /// them being on. They fold away when it turns false.
+    fn shown_when(&mut self, shown: bool, rows: impl FnOnce(&mut Rows)) {
+        let (p, id, count) = (self.p, self.id, self.count);
+        let added = fold(self.ui, id.with(("fold", count)), shown, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut nested = Rows { ui, p, id, count };
+            rows(&mut nested);
+            nested.count
+        });
+        if let Some(count) = added {
+            self.count = count;
+        }
+    }
+
     /// A setting: its name, and a description under it, on the left; its control on
     /// the right, centred against the text.
     fn row<'d>(&mut self, title: &str, detail: impl Into<Detail<'d>>, control: impl FnOnce(&mut Ui)) {
@@ -548,7 +629,7 @@ impl Rows<'_> {
     ) {
         const ICON_SIZE: f32 = 22.0;
         self.divider();
-        let (p, enabled) = (self.p, self.enabled);
+        let p = self.p;
         let ui = &mut *self.ui;
         let width = ui.available_width();
         // The control is laid out after the text, so the text wraps to the width the
@@ -557,16 +638,15 @@ impl Rows<'_> {
         let control_width: f32 = ui.data(|d| d.get_temp(control_width_id)).unwrap_or(120.0);
         let icon_width = if icon.is_some() { ICON_SIZE + 12.0 } else { 0.0 };
         let text_width = (width - 2.0 * ROW_PADDING.x - icon_width - control_width - ROW_GAP).max(60.0);
-        let fade = |colour: Color32| if enabled { colour } else { colour.gamma_multiply(0.45) };
-        let title_text = ui.painter().layout(title.to_owned(), theme::text(14.0), fade(p.text), text_width);
+        let title_text = ui.painter().layout(title.to_owned(), theme::text(14.0), p.text, text_width);
         let description_text = match detail {
             Detail::None => None,
-            Detail::Text(text) => Some(ui.painter().layout(text.to_owned(), theme::text(12.0), fade(p.text_muted), text_width)),
+            Detail::Text(text) => Some(ui.painter().layout(text.to_owned(), theme::text(12.0), p.text_muted, text_width)),
             Detail::Path(path) => {
                 let mut job = egui::text::LayoutJob::simple(
                     fit_path(ui, path, theme::text(12.0), text_width),
                     theme::text(12.0),
-                    fade(p.text_muted),
+                    p.text_muted,
                     text_width,
                 );
                 job.wrap.max_rows = 1;
@@ -574,7 +654,7 @@ impl Rows<'_> {
                 Some(ui.painter().layout_job(job))
             }
         };
-        let warning_text = warning.map(|w| ui.painter().layout(w.to_owned(), theme::text(12.0), fade(p.warning), text_width));
+        let warning_text = warning.map(|w| ui.painter().layout(w.to_owned(), theme::text(12.0), p.warning, text_width));
         let text_height = title_text.size().y
             + description_text.as_ref().map_or(0.0, |d| 1.0 + d.size().y)
             + warning_text.as_ref().map_or(0.0, |w| 3.0 + w.size().y);
@@ -586,7 +666,7 @@ impl Rows<'_> {
             let icon_rect = Rect::from_center_size(pos2(inner.left() + ICON_SIZE / 2.0, inner.center().y), vec2(ICON_SIZE, ICON_SIZE));
             if let Some(texture) = icon {
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                ui.painter().image(texture, icon_rect, uv, fade(Color32::WHITE));
+                ui.painter().image(texture, icon_rect, uv, Color32::WHITE);
             }
         }
         let text_left = inner.left() + icon_width;
@@ -606,9 +686,6 @@ impl Rows<'_> {
 
         let control_rect = Rect::from_min_max(pos2(text_left + text_width + ROW_GAP, inner.top()), inner.max);
         let mut control_ui = ui.new_child(UiBuilder::new().max_rect(control_rect).layout(Layout::right_to_left(Align::Center)));
-        if !enabled {
-            control_ui.disable();
-        }
         control(&mut control_ui);
         let used = control_ui.min_rect().width();
         if (used - control_width).abs() > 0.5 {
@@ -624,14 +701,11 @@ impl Rows<'_> {
     /// description, with the control under them.
     fn block(&mut self, title: &str, description: Option<&str>, contents: impl FnOnce(&mut Ui)) {
         self.divider();
-        let (p, enabled) = (self.p, self.enabled);
+        let p = self.p;
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(ROW_PADDING.x as i8, (ROW_PADDING.y + 1.0) as i8))
             .show(self.ui, |ui| {
                 ui.set_width(ui.available_width());
-                if !enabled {
-                    ui.disable();
-                }
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(egui::RichText::new(title).font(theme::text(14.0)).color(p.text));
                 if let Some(description) = description {
@@ -670,10 +744,11 @@ fn shortcut_button(ui: &mut Ui, p: theme::Palette, shortcut: Shortcut, recording
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &description));
     let painter = ui.painter();
     let radius = CornerRadius::same(8);
+    let hover = motion::hover(ui.ctx(), &response);
     if recording {
         painter.rect(rect, radius, p.selection, Stroke::new(1.5, p.accent), StrokeKind::Inside);
-    } else if response.hovered() {
-        painter.rect_filled(rect, radius, p.surface_hover);
+    } else {
+        painter.rect_filled(rect, radius, p.surface_hover.gamma_multiply(hover));
     }
     let mut left = rect.left() + AROUND_CAPS;
     for galley in galleys {
@@ -697,19 +772,20 @@ fn toggle(ui: &mut Ui, p: theme::Palette, on: &mut bool) -> egui::Response {
     }
     let (enabled, now_on) = (ui.is_enabled(), *on);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, now_on, ""));
+    // Off: an outline with a small grey knob at the left. On: an accent track with a
+    // white knob at the right. The knob slides and the track fills between them.
+    let ctx = ui.ctx();
+    let turned_on = motion::switch(ctx, response.id.with("on"), *on, motion::QUICK);
+    let hover = motion::hover(ctx, &response);
     let radius = rect.height() / 2.0;
+    let corners = CornerRadius::same(radius as u8);
     let painter = ui.painter();
-    if *on {
-        let fill = if response.hovered() { p.accent.gamma_multiply(0.85) } else { p.accent };
-        painter.rect_filled(rect, CornerRadius::same(radius as u8), fill);
-        painter.circle_filled(pos2(rect.right() - radius, rect.center().y), 6.0, p.on_accent());
-    } else {
-        if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(radius as u8), p.surface_hover);
-        }
-        painter.rect_stroke(rect, CornerRadius::same(radius as u8), Stroke::new(1.0, p.text_muted), StrokeKind::Inside);
-        painter.circle_filled(pos2(rect.left() + radius, rect.center().y), 5.0, p.text_muted);
-    }
+    painter.rect_filled(rect, corners, p.surface_hover.gamma_multiply(hover * (1.0 - turned_on)));
+    painter.rect_stroke(rect, corners, Stroke::new(1.0, p.text_muted.gamma_multiply(1.0 - turned_on)), StrokeKind::Inside);
+    let track = p.accent.lerp_to_gamma(p.accent.gamma_multiply(0.85), hover);
+    painter.rect_filled(rect, corners, track.gamma_multiply(turned_on));
+    let knob = pos2(egui::lerp((rect.left() + radius)..=(rect.right() - radius), turned_on), rect.center().y);
+    painter.circle_filled(knob, egui::lerp(5.0..=6.0, turned_on), p.text_muted.lerp_to_gamma(p.on_accent(), turned_on));
     response
 }
 
@@ -726,9 +802,10 @@ fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: theme::Palette, value: &mut T,
             .map(|(_, label)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), p.text).size().x + 2.0 * LABEL_PADDING)
             .collect(),
     };
-    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * INSET, SEGMENT_HEIGHT), Sense::hover());
+    let (rect, pill) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * INSET, SEGMENT_HEIGHT), Sense::hover());
     let radius = CornerRadius::same((SEGMENT_HEIGHT / 2.0) as u8);
     ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.hairline), StrokeKind::Inside);
+    let ctx = ui.ctx().clone();
 
     let mut segments = Vec::with_capacity(options.len());
     let mut left = rect.left() + INSET;
@@ -739,19 +816,22 @@ fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: theme::Palette, value: &mut T,
         if response.clicked() {
             *value = options[index].0;
         }
-        segments.push((segment, response.hovered()));
+        segments.push((segment, response));
     }
+    // Hover fills, then the accent pill sliding to the chosen choice, then the labels.
     let inner_radius = CornerRadius::same(((SEGMENT_HEIGHT - 2.0 * INSET) / 2.0) as u8);
-    for ((segment, hovered), (option, label)) in segments.into_iter().zip(options) {
-        let selected = *value == *option;
-        let (fill, text) = if selected {
-            (p.accent, p.on_accent())
-        } else if hovered {
-            (p.surface_hover, p.text)
-        } else {
-            (Color32::TRANSPARENT, p.text_muted)
-        };
-        ui.painter().rect_filled(segment, inner_radius, fill);
-        ui.painter().text(segment.center(), Align2::CENTER_CENTER, *label, font.clone(), text);
+    for (segment, response) in &segments {
+        ui.painter().rect_filled(*segment, inner_radius, p.surface_hover.gamma_multiply(motion::hover(&ctx, response)));
+    }
+    if let Some(chosen) = options.iter().position(|(option, _)| *option == *value) {
+        let target = segments[chosen].0;
+        let left = motion::ease(&ctx, pill.id.with("pill left"), target.left(), motion::QUICK);
+        let width = motion::ease(&ctx, pill.id.with("pill width"), target.width(), motion::QUICK);
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, target.top()), vec2(width, target.height())), inner_radius, p.accent);
+    }
+    for ((segment, response), (option, label)) in segments.iter().zip(options) {
+        let chosen = motion::switch(&ctx, response.id.with("chosen"), *value == *option, motion::QUICK);
+        let resting = if response.hovered() { p.text } else { p.text_muted };
+        ui.painter().text(segment.center(), Align2::CENTER_CENTER, *label, font.clone(), resting.lerp_to_gamma(p.on_accent(), chosen));
     }
 }

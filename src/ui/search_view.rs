@@ -2,7 +2,7 @@
 //! (while the query is empty) or the results list, and the answer card: above the
 //! capsule, between it and the panel, at the top of the panel, or below the panel.
 
-use super::{Action, AnswerCard, AnswerState, FileSearchStatus, LauncherApp, ResultItem, theme, theme::glyph};
+use super::{Action, AnswerCard, AnswerState, FileSearchStatus, LauncherApp, ResultItem, ViewHeight, motion, theme, theme::glyph};
 use crate::{
     answers::{AnswerEnd, MODEL_NAME},
     config::{AnswerPosition, LaunchTarget},
@@ -44,37 +44,54 @@ pub fn tallest_height(max_results: usize) -> f32 {
     CAPSULE_HEIGHT + GAP + 2.0 * PANEL_PADDING + max_results as f32 * ROW_WITH_SPACING_AT_MOST + STATUS_LINE_AT_MOST
 }
 
-/// Draws the search view and returns the height it needs, in points.
-pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f32 {
+/// Draws the search view and returns its height.
+pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> ViewHeight {
+    let ctx = ui.ctx().clone();
     let area = ui.max_rect();
-    handle_keys(app, &ui.ctx().clone(), actions);
+    handle_keys(app, &ctx, actions);
     let capsule_rect = Rect::from_min_size(area.min, vec2(area.width(), CAPSULE_HEIGHT));
     capsule(app, ui, capsule_rect, actions);
     let position = app.config.answers.enabled.then_some(app.config.answers.position);
+    // The bottom of what is drawn so far, where it will be a frame from now, and where it
+    // will be once nothing moves.
     let mut bottom = capsule_rect.bottom();
+    let mut next_bottom = bottom;
+    let mut settled_bottom = bottom;
+    let height_so_far = |bottom: f32, settled_bottom: f32| ViewHeight { shown: bottom - area.top(), settled: settled_bottom - area.top() };
 
     if position == Some(AnswerPosition::BetweenSearchAndResults)
         && let Some(answer) = lay_out_answer(app, ui, area.width(), AnswerFrame::Glass)
     {
         let rect = Rect::from_min_size(pos2(area.left(), bottom + GAP), vec2(area.width(), answer.height));
-        draw_answer(app, ui, rect, answer, actions);
+        let next_frame = Rect::from_min_size(pos2(area.left(), next_bottom + GAP), vec2(area.width(), answer.next_height));
+        settled_bottom += GAP + answer.settled_height;
+        draw_answer(app, ui, rect, next_frame, answer, actions);
         bottom = rect.bottom();
+        next_bottom = next_frame.bottom();
     }
 
     let query_empty = app.query.trim().is_empty();
+    let panel_id = Id::unique("results panel");
     if query_empty && app.config.pinned.is_empty() {
-        return bottom - area.top();
+        motion::hidden(&ctx, panel_id);
+        return height_so_far(bottom, settled_bottom);
     }
 
     // The panel's size is known only after its contents are laid out, so its
-    // background goes into a slot reserved beneath them.
+    // background goes into a slot reserved beneath them. It is drawn at the height its
+    // contents had last frame, easing to a new one; the contents are clipped to it.
     let background = ui.painter().add(egui::Shape::Noop);
     let panel_top = bottom + GAP;
+    let shown_height = motion::shown_height(&ctx, panel_id);
     let content_area = Rect::from_min_size(
         pos2(area.left() + PANEL_PADDING, panel_top + PANEL_PADDING),
         vec2(area.width() - 2.0 * PANEL_PADDING, f32::from(u16::MAX)),
     );
     let mut panel = ui.new_child(UiBuilder::new().max_rect(content_area).layout(Layout::top_down(Align::Min)));
+    if let Some(height) = shown_height {
+        let inside_padding = Rect::from_min_size(pos2(area.left(), panel_top), vec2(area.width(), (height - PANEL_PADDING).max(0.0)));
+        panel.set_clip_rect(inside_padding.intersect(ui.clip_rect()));
+    }
     if query_empty {
         pinned_tiles(app, &mut panel, actions);
     } else {
@@ -82,25 +99,33 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
             && let Some(answer) = lay_out_answer(app, &panel, content_area.width(), AnswerFrame::InPanel)
         {
             let (rect, _) = panel.allocate_exact_size(vec2(content_area.width(), answer.height), Sense::hover());
-            draw_answer(app, &mut panel, rect, answer, actions);
+            draw_answer(app, &mut panel, rect, rect, answer, actions);
         }
         results_list(app, &mut panel, actions);
         status_line(app, &mut panel);
     }
-    let panel_rect = Rect::from_min_max(pos2(area.left(), panel_top), pos2(area.right(), panel.min_rect().bottom() + PANEL_PADDING));
+    let full_height = panel.min_rect().bottom() + PANEL_PADDING - panel_top;
+    motion::measure(&ctx, panel_id, full_height);
+    let panel_rect = Rect::from_min_size(pos2(area.left(), panel_top), vec2(area.width(), shown_height.unwrap_or(full_height)));
+    let next_height = motion::next_frame(&ctx, panel_id).unwrap_or(panel_rect.height());
+    let next_frame = Rect::from_min_size(pos2(area.left(), next_bottom + GAP), vec2(area.width(), next_height));
     let outline = app.palette.outline(app.palette.hairline);
-    let shape = app.glass_shape(panel_rect, SHAPE_RADIUS, outline);
+    let shape = app.moving_glass_shape(panel_rect, next_frame, SHAPE_RADIUS, outline);
     ui.painter().set(background, shape);
     bottom = panel_rect.bottom();
+    next_bottom = next_frame.bottom();
+    settled_bottom += GAP + full_height;
 
     if position == Some(AnswerPosition::BelowResults)
         && let Some(answer) = lay_out_answer(app, ui, area.width(), AnswerFrame::Glass)
     {
         let rect = Rect::from_min_size(pos2(area.left(), bottom + GAP), vec2(area.width(), answer.height));
-        draw_answer(app, ui, rect, answer, actions);
+        let next_frame = Rect::from_min_size(pos2(area.left(), next_bottom + GAP), vec2(area.width(), answer.next_height));
+        settled_bottom += GAP + answer.settled_height;
+        draw_answer(app, ui, rect, next_frame, answer, actions);
         bottom = rect.bottom();
     }
-    bottom - area.top()
+    height_so_far(bottom, settled_bottom)
 }
 
 fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -224,8 +249,9 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
 
     let gear_rect = Rect::from_center_size(pos2(rect.right() - 27.0, rect.center().y), vec2(36.0, 36.0));
     let gear = ui.interact(gear_rect, Id::unique("settings-button"), Sense::click()).on_hover_text("Settings (Ctrl+,)");
-    if gear.hovered() {
-        ui.painter().circle_filled(gear_rect.center(), 18.0, p.surface_hover);
+    let hover = motion::hover(ui.ctx(), &gear);
+    if hover > 0.0 {
+        ui.painter().circle_filled(gear_rect.center(), 18.0, p.surface_hover.gamma_multiply(hover));
     }
     ui.painter().text(gear_rect.center(), Align2::CENTER_CENTER, glyph::SETTINGS, theme::icon(16.0), p.text_muted);
     if gear.clicked() {
@@ -302,17 +328,17 @@ fn result_menu(ui: &mut Ui, item: &ResultItem, pinned: bool, actions: &mut Vec<A
 fn results_list(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = app.palette;
     let results = app.results.clone();
+    // The highlight slides to the selected row, beneath the rows.
+    let highlight = ui.painter().add(egui::Shape::Noop);
+    let mut selected_rect = None;
     for (index, item) in results.iter().enumerate() {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
         if response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
             app.selected = index;
             app.answer_selected = false;
         }
-        let selected = index == app.selected && !app.answer_selected;
-        if selected {
-            ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.selection);
-            let bar = Rect::from_center_size(pos2(rect.left() + 3.0, rect.center().y), vec2(3.0, 18.0));
-            ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+        if index == app.selected && !app.answer_selected {
+            selected_rect = Some(rect);
         }
 
         let icon_rect = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(ROW_ICON, ROW_ICON));
@@ -350,6 +376,20 @@ fn results_list(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
         response.context_menu(|ui| result_menu(ui, item, pinned, actions));
     }
+    if let Some(target) = selected_rect {
+        let top = motion::ease(ui.ctx(), Id::unique("result highlight"), target.top(), motion::QUICK);
+        let rect = Rect::from_min_size(pos2(target.left(), top), target.size());
+        ui.painter().set(highlight, selection_highlight(p, rect));
+    }
+}
+
+/// The selected row's fill, with the accent bar at its left.
+fn selection_highlight(p: theme::Palette, rect: Rect) -> egui::Shape {
+    let bar = Rect::from_center_size(pos2(rect.left() + 3.0, rect.center().y), vec2(3.0, 18.0));
+    egui::Shape::Vec(vec![
+        egui::Shape::rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.selection),
+        egui::Shape::rect_filled(bar, CornerRadius::same(2), p.accent),
+    ])
 }
 
 /// A line under the results when there is something to say: files unavailable, still
@@ -382,6 +422,9 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
 
     let pins = app.config.pinned.clone();
+    // The highlight slides to the selected tile, beneath the tiles.
+    let highlight = ui.painter().add(egui::Shape::Noop);
+    let mut selected_rect = None;
 
     let columns = ((ui.available_width() + TILE_GAP) / (TILE_SIZE.x + TILE_GAP)).floor().max(1.0) as usize;
     for (row_index, row) in pins.chunks(columns).enumerate() {
@@ -393,15 +436,11 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             for (column_index, pin) in row.iter().enumerate() {
                 let index = row_index * columns + column_index;
                 let (rect, response) = ui.allocate_exact_size(TILE_SIZE, Sense::click_and_drag());
-                let selected = index == app.selected;
+                if index == app.selected {
+                    selected_rect = Some(rect);
+                }
                 let dragged_over = response.dnd_hover_payload::<usize>().is_some_and(|from| *from != index);
-                let fill = if selected || dragged_over {
-                    p.selection
-                } else if response.hovered() {
-                    p.surface
-                } else {
-                    Color32::TRANSPARENT
-                };
+                let fill = if dragged_over { p.selection } else { p.surface.gamma_multiply(motion::hover(ui.ctx(), &response)) };
                 ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), fill);
                 if dragged_over {
                     ui.painter().rect_stroke(rect, CornerRadius::same(INNER_RADIUS), Stroke::new(1.0, p.accent), StrokeKind::Inside);
@@ -443,6 +482,13 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             }
         });
     }
+    if let Some(target) = selected_rect {
+        let ctx = ui.ctx();
+        let left = motion::ease(ctx, Id::unique("tile highlight x"), target.left(), motion::QUICK);
+        let top = motion::ease(ctx, Id::unique("tile highlight y"), target.top(), motion::QUICK);
+        let rect = Rect::from_min_size(pos2(left, top), target.size());
+        ui.painter().set(highlight, egui::Shape::rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.selection));
+    }
 }
 
 /// Draws the answer card at the bottom of the room kept above the capsule.
@@ -450,7 +496,8 @@ pub fn answer_above_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec
     let area = ui.max_rect();
     let Some(answer) = lay_out_answer(app, ui, area.width(), AnswerFrame::Glass) else { return };
     let rect = Rect::from_min_max(pos2(area.left(), area.bottom() - GAP - answer.height), pos2(area.right(), area.bottom() - GAP));
-    draw_answer(app, ui, rect, answer, actions);
+    let next_frame = Rect::from_min_max(pos2(area.left(), area.bottom() - GAP - answer.next_height), rect.max);
+    draw_answer(app, ui, rect, next_frame, answer, actions);
 }
 
 /// How the answer is set off from what is around it.
@@ -485,8 +532,16 @@ struct AnswerLayout {
     frame: AnswerFrame,
     text: Arc<Galley>,
     colour: Color32,
-    /// The frame's height: as tall as its text, up to `ANSWER_MAX_HEIGHT`.
+    /// The frame's height as drawn this frame. A card of its own grows from the
+    /// capsule's height to `settled_height`, and on as more text arrives; inside the
+    /// results panel, the panel's height eases instead.
     height: f32,
+    /// The frame's height a frame from now.
+    next_height: f32,
+    /// As tall as its text, up to `ANSWER_MAX_HEIGHT`.
+    settled_height: f32,
+    /// From 0 as the card appears to 1.
+    opacity: f32,
 }
 
 fn lay_out_answer(app: &LauncherApp, ui: &Ui, width: f32, frame: AnswerFrame) -> Option<AnswerLayout> {
@@ -494,14 +549,30 @@ fn lay_out_answer(app: &LauncherApp, ui: &Ui, width: f32, frame: AnswerFrame) ->
     let (body, colour) = answer_body(&card, app.palette);
     let padding = frame.padding();
     let text = ui.painter().layout(body, theme::text(14.0), colour, width - 2.0 * padding.x);
-    let height = (ANSWER_LABEL_HEIGHT + text.size().y + 2.0 * padding.y).clamp(frame.min_height(), ANSWER_MAX_HEIGHT);
-    Some(AnswerLayout { card, frame, text, colour, height })
+    let settled_height = (ANSWER_LABEL_HEIGHT + text.size().y + 2.0 * padding.y).clamp(frame.min_height(), ANSWER_MAX_HEIGHT);
+    let ctx = ui.ctx();
+    let id = Id::unique("answer card").with(card.request_id);
+    let height = match frame {
+        AnswerFrame::Glass => motion::ease_from(ctx, id.with("height"), frame.min_height(), settled_height, motion::NORMAL),
+        AnswerFrame::InPanel => settled_height,
+    };
+    let next_height = match frame {
+        AnswerFrame::Glass => motion::next_frame(ctx, id.with("height")).unwrap_or(height),
+        AnswerFrame::InPanel => settled_height,
+    };
+    let opacity = motion::ease_from(ctx, id.with("opacity"), 0.0, 1.0, motion::NORMAL);
+    Some(AnswerLayout { card, frame, text, colour, height, next_height, settled_height, opacity })
 }
 
 /// Draws the answer in `rect`: its frame, the model's name, a copy button, and the text
 /// (scrolling when it is taller than the frame allows). Clicking it opens a chat.
-fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, answer: AnswerLayout, actions: &mut Vec<Action>) {
+/// `next_frame` is where the frame will be a frame from now.
+fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect, answer: AnswerLayout, actions: &mut Vec<Action>) {
     let p = app.palette;
+    let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect));
+    ui.multiply_opacity(answer.opacity);
+    // While the card grows, its text is cut off at its edge.
+    ui.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
     let card = &answer.card;
     let opens_chat = opens_chat(card);
     let response = ui.interact(rect, Id::unique("answer-card"), if opens_chat { Sense::click() } else { Sense::hover() });
@@ -516,7 +587,7 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, answer: AnswerLay
                 // Inset by half the outline, so the outline covers the fill's edge.
                 ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same((SHAPE_RADIUS - 1.0) as u8), p.selection);
             }
-            let shape = app.glass_shape(rect, SHAPE_RADIUS, outline);
+            let shape = app.moving_glass_shape(rect, next_frame, SHAPE_RADIUS, outline);
             ui.painter().add(shape);
         }
         AnswerFrame::InPanel => {
@@ -558,8 +629,9 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, answer: AnswerLay
     }
 
     let body_rect = inner.with_min_y(inner.top() + ANSWER_LABEL_HEIGHT);
+    let settled_body_height = answer.settled_height - 2.0 * answer.frame.padding().y - ANSWER_LABEL_HEIGHT;
     let (text, colour) = (answer.text, answer.colour);
-    if text.size().y <= body_rect.height() + 0.5 {
+    if text.size().y <= settled_body_height + 0.5 {
         ui.painter().galley(body_rect.min, text, colour);
     } else {
         let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)));

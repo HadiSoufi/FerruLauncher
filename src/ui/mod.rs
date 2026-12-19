@@ -2,6 +2,7 @@
 //! `search_view` and `settings_view`.
 
 mod chat_view;
+pub mod motion;
 mod search_view;
 mod settings_view;
 pub mod theme;
@@ -65,6 +66,28 @@ pub enum View {
 /// Transparent space around everything drawn, in points. egui's anti-aliased edges
 /// reach about half a pixel past a shape, and the window cuts off whatever lies outside it.
 pub const EDGE_MARGIN: f32 = 2.0;
+
+/// How far a view rises into place as it appears, in points.
+const ENTRANCE_RISE: f32 = 8.0;
+/// How faded in a view starts when switched to from another (from nothing on showing).
+const VIEW_SWITCH_START: f32 = 0.35;
+
+fn entrance_id() -> egui::Id {
+    egui::Id::unique("view entrance")
+}
+
+/// A view's height in points: as drawn this frame, and once everything moving has arrived.
+#[derive(Clone, Copy)]
+pub struct ViewHeight {
+    pub shown: f32,
+    pub settled: f32,
+}
+
+impl ViewHeight {
+    pub fn fixed(height: f32) -> Self {
+        Self { shown: height, settled: height }
+    }
+}
 
 /// The window's width for content `content_width` points wide.
 pub fn window_width(content_width: f32) -> f32 {
@@ -211,6 +234,9 @@ pub struct LauncherApp {
     glass: Option<Glass>,
     /// Rounded shapes drawn this frame (rect, corner radius in points), which get glass behind them.
     glass_shapes: Vec<(egui::Rect, f32)>,
+    /// How far the view will have moved a frame from now as it rises into place: up,
+    /// so 0 or less.
+    entrance_rise_next_frame: f32,
     /// The shapes the window is clipped to, in pixels.
     window_clip: Vec<window::RoundedRect>,
 
@@ -270,6 +296,10 @@ pub struct LauncherApp {
     /// The chat opened from an answer; kept when the launcher hides, and resumed when
     /// the same answer is clicked again.
     pub chat: Option<Chat>,
+    /// Messages the chat had when it was opened; later ones fade in.
+    pub chat_messages_when_opened: usize,
+    /// The view drawn last frame; a different one now fades in.
+    drawn_view: View,
     /// Finished answers from this session, by question; shown again without asking.
     answered: HashMap<String, AnswerCard>,
     query_changed_at: Instant,
@@ -353,6 +383,7 @@ impl LauncherApp {
             windows_colours,
             glass,
             glass_shapes: Vec::new(),
+            entrance_rise_next_frame: 0.0,
             window_clip: Vec::new(),
             apps: Vec::new(),
             apps_loaded_at: None,
@@ -361,6 +392,8 @@ impl LauncherApp {
             answers: Answers::spawn(test_mode.is_some(), wake.clone()),
             answer: None,
             chat: None,
+            chat_messages_when_opened: 0,
+            drawn_view: View::Search,
             answered: HashMap::new(),
             query_changed_at: Instant::now(),
             no_key_found: false,
@@ -447,6 +480,10 @@ impl LauncherApp {
         self.selected = 0;
         self.answer_selected = false;
         self.view = View::Search;
+        self.drawn_view = View::Search;
+        motion::read_setting();
+        motion::forget_all(ctx);
+        motion::set(ctx, entrance_id(), 0.0);
         if self.config.appearance.match_windows {
             self.windows_colours = theme::WindowsColours::read();
         }
@@ -533,7 +570,18 @@ impl LauncherApp {
     /// that reaches the edge. With glass, the glass window draws the tint, under the same
     /// edge as the blur.
     pub fn glass_shape(&mut self, rect: egui::Rect, corner_radius: f32, outline: egui::Stroke) -> egui::Shape {
-        self.glass_shapes.push((rect, corner_radius));
+        self.moving_glass_shape(rect, rect, corner_radius, outline)
+    }
+
+    /// A glass shape at `rect` now and at `next_frame` a frame from now. The glass covers
+    /// both, since its changes sometimes reach the screen a frame after egui's.
+    pub fn moving_glass_shape(&mut self, rect: egui::Rect, next_frame: egui::Rect, corner_radius: f32, outline: egui::Stroke) -> egui::Shape {
+        // A shape growing from nothing is at first shorter than its corners.
+        let fit = |rect: egui::Rect| corner_radius.min(rect.height() / 2.0).min(rect.width() / 2.0).max(0.0);
+        let glass_rect = rect.union(next_frame);
+        let glass_rect = glass_rect.union(glass_rect.translate(egui::vec2(0.0, self.entrance_rise_next_frame)));
+        self.glass_shapes.push((glass_rect, fit(glass_rect)));
+        let corner_radius = fit(rect);
         let corners = egui::CornerRadius::same(corner_radius.round() as u8);
         let outline = egui::Shape::Rect(egui::epaint::RectShape::stroke(rect, corners, outline, egui::StrokeKind::Inside));
         if self.shows_glass() {
@@ -574,16 +622,15 @@ impl LauncherApp {
         }
 
         let menu_radius = ctx.global_style().visuals.menu_corner_radius.nw as f32;
-        let mut clip = shapes;
-        ctx.memory(|memory| {
-            for layer in memory.areas().visible_layer_ids() {
-                if matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip) {
-                    if let Some(rect) = memory.area_rect(layer.id) {
-                        clip.push(to_pixels(rect, menu_radius));
-                    }
-                }
-            }
-        });
+        // A new region takes effect a frame after what egui drew with it, so while shapes
+        // move the window is clipped only to its rectangle (nothing is drawn around the
+        // shapes), and to the shapes again once nothing moves.
+        let clip = if motion::moving(ctx) {
+            let whole = ctx.input(|i| i.content_rect());
+            vec![to_pixels(whole, 0.0)]
+        } else {
+            self.window_clip_for(ctx, shapes, menu_radius, to_pixels)
+        };
         if clip != self.window_clip {
             if let Some(hwnd) = self.hwnd {
                 window::clip_to_shapes(hwnd, &clip);
@@ -594,6 +641,27 @@ impl LauncherApp {
             }
             self.window_clip = clip;
         }
+    }
+
+    /// The shapes, and any open menus and tooltips.
+    fn window_clip_for(
+        &self,
+        ctx: &egui::Context,
+        shapes: Vec<window::RoundedRect>,
+        menu_radius: f32,
+        to_pixels: impl Fn(egui::Rect, f32) -> window::RoundedRect,
+    ) -> Vec<window::RoundedRect> {
+        let mut clip = shapes;
+        ctx.memory(|memory| {
+            for layer in memory.areas().visible_layer_ids() {
+                if matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip) {
+                    if let Some(rect) = memory.area_rect(layer.id) {
+                        clip.push(to_pixels(rect, menu_radius));
+                    }
+                }
+            }
+        });
+        clip
     }
 
     fn receive_background_work(&mut self, ctx: &egui::Context) {
@@ -954,6 +1022,7 @@ impl LauncherApp {
                 } else {
                     self.chat = Some(Chat::from_card(card));
                 }
+                self.chat_messages_when_opened = self.chat.as_ref().map_or(0, |c| c.messages.len());
                 self.view = View::Chat;
             }
             Action::SendChat => {
@@ -1091,9 +1160,12 @@ impl LauncherApp {
         config.save();
     }
 
-    /// Sizes the window to its content's height and the configured width.
-    fn fit_height(&mut self, ctx: &egui::Context, content_height: f32) {
-        let height = content_height.ceil();
+    /// Sizes the window to its content's height and the configured width. It grows at
+    /// once to the height the content is moving to, and shrinks only once nothing moves;
+    /// the window region already hides whatever is not drawn.
+    fn fit_height(&mut self, ctx: &egui::Context, shown: f32, settled: f32) {
+        let wanted = shown.max(settled).ceil();
+        let height = if motion::moving(ctx) { wanted.max(self.last_height) } else { wanted };
         let width = window_width(self.config.appearance.width);
         if (height - self.last_height).abs() >= 1.0 || width != self.last_width {
             self.last_height = height;
@@ -1261,6 +1333,7 @@ impl LauncherApp {
             (self.pin_file_search_pending, "pin file search"),
             (!window_matches, "window size"),
             (!self.test_input_next_frame.is_empty(), "click release"),
+            (motion::moving(ctx), "animation"),
             (ctx.will_discard(), "frame discarded"),
         ]
         .into_iter()
@@ -1415,11 +1488,24 @@ impl eframe::App for LauncherApp {
 impl LauncherApp {
     fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let ctx = ctx.clone();
+        motion::start_frame(&ctx);
         if !self.visible {
             return;
         }
         self.take_focus_after_showing(&ctx);
         self.track_pointer(&ctx);
+        if self.view != self.drawn_view {
+            self.drawn_view = self.view;
+            motion::set(&ctx, entrance_id(), VIEW_SWITCH_START);
+        }
+        let entrance = motion::ease(&ctx, entrance_id(), 1.0, motion::NORMAL);
+        let entrance_next_frame = motion::next_frame(&ctx, entrance_id()).unwrap_or(entrance);
+        let rise = (1.0 - entrance) * ENTRANCE_RISE;
+        self.entrance_rise_next_frame = (entrance - entrance_next_frame) * ENTRANCE_RISE;
+        ui.multiply_opacity(entrance);
+        if let Some(glass) = &mut self.glass {
+            glass.set_opacity(entrance_next_frame);
+        }
 
         self.glass_shapes.clear();
         let mut actions = Vec::new();
@@ -1428,11 +1514,11 @@ impl LauncherApp {
             let (x, y, _, _) = window::screen_rect(hwnd);
             window::place_at(hwnd, (x + right, y + down));
         }
-        let content_area = ui.max_rect().shrink(EDGE_MARGIN);
+        let content_area = ui.max_rect().shrink(EDGE_MARGIN).translate(egui::vec2(0.0, rise));
         let answer_space = self.space_above_search();
         let view_area = content_area.with_min_y(content_area.top() + answer_space);
         let answer_area = content_area.with_max_y(view_area.top());
-        let view_height = ui
+        let view_height: ViewHeight = ui
             .scope_builder(egui::UiBuilder::new().max_rect(view_area), |ui| match self.view {
                 View::Search => search_view::draw(self, ui, &mut actions),
                 View::Settings => settings_view::draw(self, ui, &mut actions),
@@ -1446,6 +1532,7 @@ impl LauncherApp {
         for action in actions {
             self.apply(&ctx, action);
         }
-        self.fit_height(&ctx, answer_space + view_height + 2.0 * EDGE_MARGIN);
+        let around = answer_space + 2.0 * EDGE_MARGIN;
+        self.fit_height(&ctx, around + rise + view_height.shown, around + view_height.settled);
     }
 }

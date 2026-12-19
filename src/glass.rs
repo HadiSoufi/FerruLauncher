@@ -81,6 +81,7 @@ pub struct Glass {
     /// What the panes currently show, so unchanged frames send nothing.
     shown: Vec<GlassShape>,
     shown_tint: Tint,
+    shown_opacity: f32,
 }
 
 impl Glass {
@@ -115,15 +116,16 @@ impl Glass {
             panes: Vec::new(),
             shown: Vec::new(),
             shown_tint: Tint::default(),
+            shown_opacity: 1.0,
         })
     }
 
-    /// Shows glass behind exactly these shapes, and nowhere else.
     /// The window under the launcher that shows the glass.
     pub fn window(&self) -> HWND {
         self.backdrop_window
     }
 
+    /// Shows glass behind exactly these shapes, and nowhere else.
     pub fn set_shapes(&mut self, shapes: &[GlassShape], tint: Tint) {
         if shapes == self.shown.as_slice() && tint == self.shown_tint {
             return;
@@ -131,6 +133,13 @@ impl Glass {
         if self.try_set_shapes(shapes, tint).is_ok() {
             self.shown = shapes.to_vec();
             self.shown_tint = tint;
+        }
+    }
+
+    /// How opaque all the glass is, from 0 to 1 (it fades in with the launcher).
+    pub fn set_opacity(&mut self, opacity: f32) {
+        if opacity != self.shown_opacity && self.root.SetOpacity(opacity).is_ok() {
+            self.shown_opacity = opacity;
         }
     }
 

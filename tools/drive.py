@@ -20,6 +20,12 @@ Steps (one quoted argument each):
                         few milliseconds for 1.5 seconds, printing the brightness of the
                         title-bar band and the capsule when either changes (shows open
                         animations and a title bar drawn by Windows)
+  film NAME[@SECONDS] COMMAND
+                        send a control command and capture the whole window area (as tall
+                        as the window can grow) as fast as possible for 0.6 seconds (or
+                        SECONDS), saving
+                        each capture as OUT/NAME-NN.png and printing when it was taken
+                        (for animations)
   send-message NAME [WPARAM [LPARAM]]
                         send a window message to the launcher window, as Windows would
                         (names in WINDOW_MESSAGES), and wait 300 ms for it to be drawn
@@ -246,6 +252,18 @@ def main():
                 if reply.startswith("ok"):
                     state = parse_state(reply)
                 continue
+            if word == "film":
+                name, _, command = rest.partition(" ")
+                name, _, seconds = name.partition("@")
+                if state is None:
+                    print(f"{step}: needs a control command first"); continue
+                connection.sendall((command + "\n").encode("utf-8"))
+                film(at, state, options.out, name, float(seconds or 0.6))
+                reply = replies.readline().strip()
+                print(f"> {command}\n  {reply}")
+                if reply.startswith("ok") and "window=" in reply:
+                    state = parse_state(reply)
+                continue
             if word == "send-message":
                 print(f"> {step}\n  {send_message(launcher.pid, rest)}")
                 continue
@@ -300,6 +318,23 @@ def layers(state, pid, out, name):
         cells = "".join(f"{'%5.0f / %-5.0f' % grab.box_stats(*box):>22}" for grab in grabs.values())
         print(f"  {place[:40]:<40}\n  {'':22}{cells}")
     print(f"  saved {out}\\{name} - *.png")
+
+
+def film(at, state, out, name, seconds=0.6):
+    """Captures the window's area, as tall as the window can grow, as fast as possible
+    while a command takes effect, and saves every capture."""
+    # The window's place before its first showing is not the test position.
+    x, y = at
+    w = max(state["window"][2], WINDOW_WIDTH + 4)
+    start = time.time()
+    grabs = []
+    while time.time() - start < seconds:
+        taken = (time.time() - start) * 1000
+        grabs.append((taken, Grab(x - MARGIN, y - MARGIN, w + 2 * MARGIN, TALLEST_WINDOW + 2 * MARGIN)))
+    # Saved afterwards: writing a PNG takes far longer than a frame.
+    for count, (taken, grab) in enumerate(grabs):
+        grab.save_png(os.path.join(out, f"{name}-{count:02}.png"))
+        print(f"  {taken:5.0f} ms: {name}-{count:02}.png")
 
 
 def watch(at, out, seconds=1.5):

@@ -89,6 +89,21 @@ pub fn turn_off_dwm_frame(hwnd: HWND) {
 }
 
 /// Stops DWM animating the window when it is shown or hidden.
+/// Windows' "Animation effects" setting (Accessibility > Visual effects).
+pub fn animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut enabled = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut BOOL as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    enabled.as_bool()
+}
+
 pub fn turn_off_animations(hwnd: HWND) {
     set_attribute::<BOOL>(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &BOOL(1));
 }

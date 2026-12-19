@@ -1,7 +1,7 @@
 //! The chat with Claude that continues from the answer card: the messages, newest at the
 //! bottom, and a reply box under them.
 
-use super::{Action, AnswerState, LauncherApp, search_view::{SHAPE_RADIUS, reply_text}, theme, theme::glyph};
+use super::{Action, AnswerState, LauncherApp, ViewHeight, motion, search_view::{SHAPE_RADIUS, reply_text}, theme, theme::glyph};
 use crate::answers::{AnswerEnd, MODEL_NAME, Speaker};
 use eframe::egui::{self, Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2};
 
@@ -16,8 +16,8 @@ const REPLY_BOX_HEIGHT: f32 = 44.0;
 const YOUR_MESSAGE_WIDTH: f32 = 0.78;
 const MESSAGE_RADIUS: u8 = 14;
 
-/// Draws the chat view and returns the height it needs, in points.
-pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f32 {
+/// Draws the chat view and returns its height.
+pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> ViewHeight {
     let area = ui.max_rect();
     let page = Rect::from_min_size(area.min, vec2(area.width(), PAGE_HEIGHT));
     let shape = app.glass_shape(page, SHAPE_RADIUS, app.palette.outline(app.palette.hairline));
@@ -28,15 +28,15 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     }
     let Some(chat) = app.chat.as_mut() else {
         actions.push(Action::CloseChat);
-        return PAGE_HEIGHT;
+        return ViewHeight::fixed(PAGE_HEIGHT);
     };
+    let ctx = ui.ctx().clone();
+    let messages_when_opened = app.chat_messages_when_opened;
 
     let inner = page.shrink(PADDING);
     let back_rect = Rect::from_center_size(pos2(inner.left() + 18.0, inner.top() + HEADER_HEIGHT / 2.0), vec2(32.0, 32.0));
     let back = ui.interact(back_rect, Id::unique("chat-back"), Sense::click()).on_hover_text("Back to search");
-    if back.hovered() {
-        ui.painter().circle_filled(back_rect.center(), 16.0, p.surface_hover);
-    }
+    ui.painter().circle_filled(back_rect.center(), 16.0, p.surface_hover.gamma_multiply(motion::hover(&ctx, &back)));
     ui.painter().text(back_rect.center(), Align2::CENTER_CENTER, glyph::BACK, theme::icon(13.0), p.text);
     ui.painter().text(pos2(back_rect.right() + 8.0, back_rect.center().y), Align2::LEFT_CENTER, MODEL_NAME, theme::semibold(16.0), p.text);
     if back.clicked() {
@@ -54,7 +54,15 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
         .show(&mut messages_ui, |ui| {
             ui.spacing_mut().item_spacing.y = 14.0;
             let your_width = ui.available_width() * YOUR_MESSAGE_WIDTH;
-            for message in &chat.messages {
+            let base_opacity = ui.opacity();
+            for (index, message) in chat.messages.iter().enumerate() {
+                // Messages sent or received while the chat is open fade in.
+                let opacity = if index < messages_when_opened {
+                    1.0
+                } else {
+                    motion::ease_from(&ctx, Id::unique("chat message").with(index), 0.0, 1.0, motion::NORMAL)
+                };
+                ui.set_opacity(base_opacity * opacity);
                 match message.speaker {
                     Speaker::You => {
                         // Laid out first, so the bubble can be as wide as its text.
@@ -101,10 +109,10 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     let send_rect = Rect::from_center_size(pos2(reply_box.right() - REPLY_BOX_HEIGHT / 2.0, reply_box.center().y), vec2(32.0, 32.0));
     let can_send = !arriving && !chat.draft.trim().is_empty();
     let send = ui.interact(send_rect, Id::unique("chat-send"), if can_send { Sense::click() } else { Sense::hover() });
-    if can_send {
-        ui.painter().circle_filled(send_rect.center(), 16.0, if send.hovered() { p.accent.gamma_multiply(0.85) } else { p.accent });
-    }
-    let send_colour = if can_send { p.on_accent() } else { p.text_faint };
+    let ready = motion::switch(&ctx, send.id.with("ready"), can_send, motion::QUICK);
+    let send_fill = p.accent.lerp_to_gamma(p.accent.gamma_multiply(0.85), motion::hover(&ctx, &send));
+    ui.painter().circle_filled(send_rect.center(), 16.0, send_fill.gamma_multiply(ready));
+    let send_colour = p.text_faint.lerp_to_gamma(p.on_accent(), ready);
     ui.painter().text(send_rect.center(), Align2::CENTER_CENTER, glyph::SEND, theme::icon(13.0), send_colour);
 
     let text_rect = Rect::from_min_max(pos2(reply_box.left() + 18.0, reply_box.top()), pos2(send_rect.left() - 8.0, reply_box.bottom()));
@@ -132,5 +140,5 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     if (submitted || send.clicked()) && can_send {
         actions.push(Action::SendChat);
     }
-    PAGE_HEIGHT
+    ViewHeight::fixed(PAGE_HEIGHT)
 }
