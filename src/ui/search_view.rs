@@ -127,20 +127,21 @@ fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Act
         actions.push(Action::Ask);
     }
 
-    if item_count > 0 {
-        if next {
-            app.selected = (app.selected + 1) % item_count;
-        }
-        if previous {
-            app.selected = (app.selected + item_count - 1) % item_count;
-        }
+    let card_selectable = !query_empty && app.config.answers.enabled && app.answer.as_ref().is_some_and(opens_chat);
+    if !card_selectable {
+        app.answer_selected = false;
     }
-    let selected: Option<(String, LaunchTarget)> = if query_empty {
-        app.config.pinned.get(app.selected).map(|p| (p.name.clone(), p.target.clone()))
-    } else {
-        app.results.get(app.selected).map(|r| (r.title.clone(), r.target.clone()))
-    };
-    if let Some((name, target)) = selected {
+    if next {
+        move_selection(app, item_count, card_selectable, 1);
+    }
+    if previous {
+        move_selection(app, item_count, card_selectable, -1);
+    }
+    if app.answer_selected {
+        if open {
+            actions.push(Action::OpenChat);
+        }
+    } else if let Some((name, target)) = selected_item(app, query_empty) {
         if admin {
             actions.push(Action::LaunchAsAdmin(target));
         } else if reveal {
@@ -161,6 +162,40 @@ fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Act
             app.query.clear();
         }
     }
+}
+
+/// Moves the highlight `step` places along the arrow-key order: the results (or pinned
+/// tiles), with the answer card before them when it is drawn above them, or after them when
+/// it is drawn below. Wraps around at both ends.
+fn move_selection(app: &mut LauncherApp, item_count: usize, card_selectable: bool, step: isize) {
+    let slots = item_count + usize::from(card_selectable);
+    if slots == 0 {
+        return;
+    }
+    let card_first = app.config.answers.position != AnswerPosition::BelowResults;
+    let card_slot = if card_first { 0 } else { item_count };
+    let first_row_slot = usize::from(card_selectable && card_first);
+    let current = if app.answer_selected { card_slot } else { app.selected + first_row_slot };
+    let target = (current as isize + step).rem_euclid(slots as isize) as usize;
+    app.answer_selected = card_selectable && target == card_slot;
+    if !app.answer_selected {
+        app.selected = target - first_row_slot;
+    }
+}
+
+/// The highlighted result, or pinned tile when the query is empty: its name and target.
+fn selected_item(app: &LauncherApp, query_empty: bool) -> Option<(String, LaunchTarget)> {
+    if query_empty {
+        app.config.pinned.get(app.selected).map(|p| (p.name.clone(), p.target.clone()))
+    } else {
+        app.results.get(app.selected).map(|r| (r.title.clone(), r.target.clone()))
+    }
+}
+
+/// Whether clicking the card (or Enter on it) opens a chat: not when it only says why
+/// there is no answer.
+fn opens_chat(card: &AnswerCard) -> bool {
+    !matches!(card.state, AnswerState::Ended(AnswerEnd::Failed(_) | AnswerEnd::NoKey))
 }
 
 /// One line of text, cut with "…" to fit `max_width`.
@@ -269,10 +304,11 @@ fn results_list(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let results = app.results.clone();
     for (index, item) in results.iter().enumerate() {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-        let selected = index == app.selected;
         if response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
             app.selected = index;
+            app.answer_selected = false;
         }
+        let selected = index == app.selected && !app.answer_selected;
         if selected {
             ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.selection);
             let bar = Rect::from_center_size(pos2(rect.left() + 3.0, rect.center().y), vec2(3.0, 18.0));
@@ -466,20 +502,33 @@ fn lay_out_answer(app: &LauncherApp, ui: &Ui, width: f32, frame: AnswerFrame) ->
 /// (scrolling when it is taller than the frame allows). Clicking it opens a chat.
 fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, answer: AnswerLayout, actions: &mut Vec<Action>) {
     let p = app.palette;
+    let card = &answer.card;
+    let opens_chat = opens_chat(card);
+    let response = ui.interact(rect, Id::unique("answer-card"), if opens_chat { Sense::click() } else { Sense::hover() });
+    if opens_chat && response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+        app.answer_selected = true;
+    }
+    let selected = app.answer_selected;
     match answer.frame {
         AnswerFrame::Glass => {
-            let shape = app.glass_shape(rect, SHAPE_RADIUS, p.outline(p.hairline));
+            let outline = p.outline(if selected { p.accent } else { p.hairline });
+            if selected {
+                // Inset by half the outline, so the outline covers the fill's edge.
+                ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same((SHAPE_RADIUS - 1.0) as u8), p.selection);
+            }
+            let shape = app.glass_shape(rect, SHAPE_RADIUS, outline);
             ui.painter().add(shape);
         }
         AnswerFrame::InPanel => {
-            ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.surface);
+            ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), if selected { p.selection } else { p.surface });
+            if selected {
+                let bar = Rect::from_center_size(pos2(rect.left() + 3.0, rect.center().y), vec2(3.0, 18.0));
+                ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
+            }
         }
     }
 
-    let card = &answer.card;
     let has_text = !card.text.trim().is_empty();
-    let opens_chat = !matches!(card.state, AnswerState::Ended(AnswerEnd::Failed(_) | AnswerEnd::NoKey));
-    let response = ui.interact(rect, Id::unique("answer-card"), if opens_chat { Sense::click() } else { Sense::hover() });
     let inner = rect.shrink2(answer.frame.padding());
     ui.painter().text(inner.left_top(), Align2::LEFT_TOP, MODEL_NAME, theme::semibold(11.0), p.text_faint);
 
@@ -499,6 +548,7 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, answer: AnswerLay
     let copied_for = card.copied_at.map(|t| t.elapsed()).filter(|e| *e < COPIED_NOTICE);
     let hint = match copied_for {
         Some(_) => "Copied",
+        None if opens_chat && selected => "Enter to chat",
         None if opens_chat && response.hovered() => "Click to chat",
         None => "",
     };

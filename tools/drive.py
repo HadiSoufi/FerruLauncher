@@ -196,7 +196,7 @@ def sample_places(state):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--checker-window":
         return checker_window(*(int(v) for v in sys.argv[2:6]), sys.argv[6] if len(sys.argv) > 6 else "checker")
-    parser = argparse.ArgumentParser(usage=__doc__)
+    parser = argparse.ArgumentParser(usage=__doc__.replace("%", "%%"))
     parser.add_argument("--at")
     parser.add_argument("--background", choices=["checker", "black", "white", "desktop"], default="desktop")
     parser.add_argument("--config")

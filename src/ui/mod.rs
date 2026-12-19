@@ -232,6 +232,8 @@ pub struct LauncherApp {
     pub results: Vec<ResultItem>,
     /// Highlighted result, or highlighted pinned tile when the query is empty.
     pub selected: usize,
+    /// The answer card is highlighted instead of `selected` (arrow keys reach it).
+    pub answer_selected: bool,
     pub view: View,
     pub settings_page: settings_view::Page,
 
@@ -244,8 +246,12 @@ pub struct LauncherApp {
     /// Whether this showing has tried taking focus with Alt held (see `window::take_focus`).
     tried_focus_with_alt: bool,
     pub focus_query_next_frame: bool,
+    /// Test mode: input held back for the next frame (a click's release).
+    test_input_next_frame: Vec<egui::Event>,
     /// Content height last sent to the window, in points.
     last_height: f32,
+    /// Window width last sent to the window, in points.
+    last_width: f32,
     /// Typed into the search box the first time the launcher is shown (--query).
     first_query: Option<String>,
     /// Where the mouse pointer was when the window appeared under it.
@@ -289,9 +295,10 @@ pub struct LauncherApp {
     pub recording_shortcut: bool,
     /// Why the last shortcut recorded was not used.
     pub recorded_shortcut_problem: Option<&'static str>,
-    /// Pixels to move the window down at the start of the next frame, whose layout has
-    /// that much less room above the search box.
-    window_shift: Option<i32>,
+    /// Pixels to move the window (right, down) at the start of the next frame: down by the
+    /// room above the search box the new layout no longer has, left by half the width it
+    /// gained, so the window stays centred where it was.
+    window_shift: Option<(i32, i32)>,
     /// How far the settings page is scrolled, as of the last frame that drew it.
     settings_scroll: f32,
     /// The settings page scrolled during this frame (it eases toward a wheel's target).
@@ -379,6 +386,7 @@ impl LauncherApp {
             results_query: String::new(),
             results: Vec::new(),
             selected: 0,
+            answer_selected: false,
             view: View::Search,
             settings_page: settings_view::Page::General,
             visible: false,
@@ -388,7 +396,9 @@ impl LauncherApp {
             last_focus_attempt: Instant::now(),
             tried_focus_with_alt: false,
             focus_query_next_frame: false,
+            test_input_next_frame: Vec::new(),
             last_height: 0.0,
+            last_width: 0.0,
             first_query,
             pointer_at_show: None,
             pointer_moved_since_shown: false,
@@ -435,6 +445,7 @@ impl LauncherApp {
         self.results_query = String::from("\u{0}"); // forces a recompute
         self.pin_search.clear();
         self.selected = 0;
+        self.answer_selected = false;
         self.view = View::Search;
         if self.config.appearance.match_windows {
             self.windows_colours = theme::WindowsColours::read();
@@ -710,6 +721,7 @@ impl LauncherApp {
     fn on_query_changed(&mut self) {
         self.results_query = self.query.clone();
         self.selected = 0;
+        self.answer_selected = false;
         self.query_changed_at = Instant::now();
         let question = self.query.trim().to_string();
         if let Some(card) = &self.answer {
@@ -1053,10 +1065,10 @@ impl LauncherApp {
             if answers.enabled && answers.position == AnswerPosition::AboveSearch { search_view::ANSWER_SPACE } else { 0.0 }
         };
         let space_above_now = self.space_above_search();
-        if space_above_now != space_above_before {
-            // Moves the window so that what is below the room (the search box, or this
-            // page) stays where it is on screen.
-            self.window_shift = Some(((space_above_before - space_above_now) * ctx.pixels_per_point()).round() as i32);
+        let width_gained = self.config.appearance.width - previous.appearance.width;
+        if space_above_now != space_above_before || width_gained != 0.0 {
+            let pixels = |points: f32| (points * ctx.pixels_per_point()).round() as i32;
+            self.window_shift = Some((pixels(-width_gained / 2.0), pixels(space_above_before - space_above_now)));
             ctx.request_repaint();
         }
         let config = &self.config;
@@ -1079,12 +1091,14 @@ impl LauncherApp {
         config.save();
     }
 
-    /// Sizes the window to its content.
+    /// Sizes the window to its content's height and the configured width.
     fn fit_height(&mut self, ctx: &egui::Context, content_height: f32) {
         let height = content_height.ceil();
-        if (height - self.last_height).abs() >= 1.0 {
+        let width = window_width(self.config.appearance.width);
+        if (height - self.last_height).abs() >= 1.0 || width != self.last_width {
             self.last_height = height;
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(window_width(self.config.appearance.width), height)));
+            self.last_width = width;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(width, height)));
         }
     }
 
@@ -1166,6 +1180,7 @@ impl LauncherApp {
     fn apply_test_commands(&mut self, ctx: &egui::Context, input: &mut Vec<egui::Event>) {
         let Some(control) = &self.test_control else { return };
         let commands: Vec<Command> = control.commands.try_iter().collect();
+        input.append(&mut self.test_input_next_frame);
         for command in commands {
             match command {
                 Command::Show => {
@@ -1182,7 +1197,16 @@ impl LauncherApp {
                     self.query = text;
                     self.view = View::Search;
                 }
-                Command::Input(events) => input.extend(events),
+                Command::Input(mut events) => {
+                    // A real click's release arrives in a later frame than its press, and a
+                    // slider moves only on a press it sees held.
+                    let release = events.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. }));
+                    if let Some(release) = release {
+                        self.test_input_next_frame = events.split_off(release);
+                        ctx.request_repaint();
+                    }
+                    input.extend(events);
+                }
                 Command::ClickTarget { x, y } => {
                     let (left, top, _, _) = self.hwnd.map(window::screen_rect).unwrap_or_default();
                     let point = windows::Win32::Foundation::POINT { x: left + x, y: top + y };
@@ -1214,16 +1238,15 @@ impl LauncherApp {
         self.settings_scroll = offset;
     }
 
-    /// Nothing is still on its way: apps listed, files searched, icons loaded, answers
-    /// arrived, the settings page done scrolling, and the window at the size and
-    /// visibility asked for.
     /// What the launcher is still waiting for before a test command is answered; empty
     /// once settled.
     fn unsettled_reasons(&self, ctx: &egui::Context) -> Vec<&'static str> {
         let window_matches = self.hwnd.is_none_or(|hwnd| {
             let visible = window::is_visible(hwnd);
-            let height_points = window::screen_rect(hwnd).3 as f32 / ctx.pixels_per_point();
-            visible == self.visible && (!visible || (height_points - self.last_height).abs() < 1.5)
+            let (_, _, width, height) = window::screen_rect(hwnd);
+            let points = |pixels: i32| pixels as f32 / ctx.pixels_per_point();
+            visible == self.visible
+                && (!visible || ((points(height) - self.last_height).abs() < 1.5 && (points(width) - self.last_width).abs() < 1.5))
         });
         [
             (self.query != self.results_query, "search to run"),
@@ -1237,6 +1260,7 @@ impl LauncherApp {
             (self.pin_search != self.pin_search_done_for, "pin search to run"),
             (self.pin_file_search_pending, "pin file search"),
             (!window_matches, "window size"),
+            (!self.test_input_next_frame.is_empty(), "click release"),
             (ctx.will_discard(), "frame discarded"),
         ]
         .into_iter()
@@ -1328,7 +1352,7 @@ impl LauncherApp {
             self.query,
             self.results.len(),
             self.config.pinned.len(),
-            self.selected,
+            if self.answer_selected { "answer-card".to_string() } else { self.selected.to_string() },
             self.waiting_for,
             self.config.hotkeys.launch_with,
             if self.recording_shortcut { "yes" } else { "no" },
@@ -1400,9 +1424,9 @@ impl LauncherApp {
         self.glass_shapes.clear();
         let mut actions = Vec::new();
         self.settings_scrolling = false;
-        if let (Some(shift), Some(hwnd)) = (self.window_shift.take(), self.hwnd) {
+        if let (Some((right, down)), Some(hwnd)) = (self.window_shift.take(), self.hwnd) {
             let (x, y, _, _) = window::screen_rect(hwnd);
-            window::place_at(hwnd, (x, y + shift));
+            window::place_at(hwnd, (x + right, y + down));
         }
         let content_area = ui.max_rect().shrink(EDGE_MARGIN);
         let answer_space = self.space_above_search();

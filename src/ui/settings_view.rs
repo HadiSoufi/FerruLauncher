@@ -188,11 +188,11 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let (recording, can_record) = (app.recording_shortcut, app.can_record_shortcut());
     let shortcut = app.config.hotkeys.launch_with;
     let description = if !can_record {
-        "Unavailable when started with --no-hotkeys"
+        Some("Unavailable when started with --no-hotkeys")
     } else if recording {
-        "Press keys, or tap a single modifier key"
+        Some("Press keys, or tap a single modifier key")
     } else {
-        "Opens and closes the launcher"
+        None
     };
     let warning = match app.recorded_shortcut_problem {
         Some(problem) => Some(problem.to_string()),
@@ -203,14 +203,14 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     };
     let config = &mut app.config;
     card(ui, p, |rows| {
-        rows.row_with_warning("Launch with", Some(description), warning.as_deref(), |ui| {
+        rows.row_with_warning("Hotkey", description, warning.as_deref(), |ui| {
             ui.add_enabled_ui(can_record, |ui| {
                 if shortcut_button(ui, p, shortcut, recording).clicked() {
                     actions.push(if recording { Action::StopRecordingShortcut } else { Action::RecordShortcut });
                 }
             });
         });
-        rows.row("Hide when inactive", Some("When you click elsewhere or switch windows"), |ui| {
+        rows.row("Close on click outside", None, |ui| {
             toggle(ui, p, &mut config.behaviour.hide_when_focus_lost);
         });
         rows.row("Start with Windows", None, |ui| {
@@ -255,8 +255,18 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
         });
     });
     card(ui, p, |rows| {
-        rows.row("Width", None, |ui| {
-            ui.add(egui::Slider::new(&mut appearance.width, 520.0..=1000.0).suffix(" pt").step_by(10.0));
+        rows.row("Window width", None, |ui| {
+            // Applied when the slider is let go: resizing the window moves the slider
+            // under the pointer, which would change the value again.
+            let dragged_width_id = Id::unique("window width being dragged");
+            let mut width = ui.data(|d| d.get_temp(dragged_width_id)).unwrap_or(appearance.width);
+            let slider = ui.add(egui::Slider::new(&mut width, 520.0..=1000.0).step_by(10.0));
+            if slider.dragged() {
+                ui.data_mut(|d| d.insert_temp(dragged_width_id, width));
+            } else {
+                ui.data_mut(|d| d.remove::<f32>(dragged_width_id));
+                appearance.width = width;
+            }
         });
     });
 }
@@ -278,6 +288,19 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
             ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
         });
         rows.block("Excluded folders", Some("Not shown in results"), |ui| {
+            let new_path_id = Id::unique("new-excluded-path");
+            let mut new_path: String = ui.data_mut(|d| d.get_temp(new_path_id).unwrap_or_default());
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut new_path).hint_text("Folder path").desired_width(ui.available_width() - 64.0),
+                );
+                let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Add").clicked() || submitted) && !new_path.trim().is_empty() {
+                    search.excluded_paths.insert(0, new_path.trim().to_string());
+                    new_path.clear();
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(new_path_id, new_path));
             let mut remove = None;
             for (index, path) in search.excluded_paths.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -292,19 +315,6 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
             if let Some(index) = remove {
                 search.excluded_paths.remove(index);
             }
-            let new_path_id = Id::unique("new-excluded-path");
-            let mut new_path: String = ui.data_mut(|d| d.get_temp(new_path_id).unwrap_or_default());
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut new_path).hint_text("Folder path").desired_width(ui.available_width() - 64.0),
-                );
-                let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Add").clicked() || submitted) && !new_path.trim().is_empty() {
-                    search.excluded_paths.push(new_path.trim().to_string());
-                    new_path.clear();
-                }
-            });
-            ui.data_mut(|d| d.insert_temp(new_path_id, new_path));
         });
     });
 }
@@ -656,7 +666,7 @@ fn shortcut_button(ui: &mut Ui, p: theme::Palette, shortcut: Shortcut, recording
     let size = vec2(caps_width + 2.0 * AROUND_CAPS, CAP_HEIGHT + 2.0 * AROUND_CAPS);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
-    let description = if recording { "Press a shortcut".to_string() } else { format!("Launch with {shortcut}") };
+    let description = if recording { "Press a shortcut".to_string() } else { format!("Hotkey {shortcut}") };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &description));
     let painter = ui.painter();
     let radius = CornerRadius::same(8);
