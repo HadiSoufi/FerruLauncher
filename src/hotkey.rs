@@ -66,6 +66,11 @@ static KEEP_START_CLOSED: AtomicBool = AtomicBool::new(false);
 static WINDOWS_KEY_HELD: AtomicBool = AtomicBool::new(false);
 /// GetTickCount64 when a held-back Win was last passed on to Windows with another key.
 static PASSED_ON_AT_TICK: AtomicU64 = AtomicU64::new(0);
+/// GetTickCount64 when a held-back Win was last tapped.
+static HELD_BACK_TAP_AT_TICK: AtomicU64 = AtomicU64::new(0);
+/// Start coming to the front this long after a held-back Win tap, with no Win shortcut
+/// passed on to Windows meanwhile, was not asked for. It has come 125 to 650 ms after one.
+const UNASKED_START_MS: u64 = 1500;
 /// Windows refused the combination: another program, or Windows itself, has it.
 static REGISTRATION_FAILED: AtomicBool = AtomicBool::new(false);
 static HOTKEY_THREAD: MessageThread = MessageThread::new();
@@ -197,6 +202,9 @@ fn watch_for_tap(vk: u16, down: bool, held_back: bool) -> Option<LRESULT> {
                 if kept_from_windows && !held_back {
                     release_without_effect(vk);
                 }
+                if held_back {
+                    HELD_BACK_TAP_AT_TICK.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+                }
                 HOTKEY_THREAD.post(TAP_TOGGLE_MESSAGE);
                 let kept = match key {
                     _ if held_back => "; Windows never saw it",
@@ -226,10 +234,16 @@ pub fn keeps_start_closed() -> bool {
     KEEP_START_CLOSED.load(Ordering::Relaxed)
 }
 
-/// Whether a held-back Win has been passed on to Windows, with another key, since `tick`
-/// (GetTickCount64).
-pub fn windows_key_passed_on_since(tick: u64) -> bool {
-    PASSED_ON_AT_TICK.load(Ordering::Relaxed) >= tick
+/// Whether Start, coming to the front now, opened by itself after a held-back Win tap
+/// rather than for a Win shortcut the user pressed.
+pub fn start_would_be_unasked() -> bool {
+    let now = unsafe { GetTickCount64() };
+    let tapped_at = HELD_BACK_TAP_AT_TICK.load(Ordering::Relaxed);
+    let passed_on_at = PASSED_ON_AT_TICK.load(Ordering::Relaxed);
+    keeps_start_closed()
+        && tapped_at != 0
+        && now.saturating_sub(tapped_at) < UNASKED_START_MS
+        && now.saturating_sub(passed_on_at) >= UNASKED_START_MS
 }
 
 /// Whether the hook has seen a Windows key go down and not yet come up.

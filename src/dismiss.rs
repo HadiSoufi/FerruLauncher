@@ -41,6 +41,8 @@ static HIDDEN_AT_TICK: AtomicU64 = AtomicU64::new(0);
 /// long. It is polled: Windows Search coming to the front raises no foreground event.
 const FRONT_LOG_WINDOW_MS: u64 = 1000;
 const FRONT_POLL_MS: u32 = 25;
+/// While Start stays in front unasked, Escape is sent again this often.
+const ESCAPE_REPEAT_MS: u64 = 100;
 
 fn is_launcher_window(hwnd: HWND) -> bool {
     let value = hwnd.0 as isize;
@@ -100,6 +102,9 @@ fn respond_to_front(front: HWND, windows_key_down: bool) -> FrontResponse {
     if windows_key_down {
         return FrontResponse::IgnoreWhileWindowsKeyDown;
     }
+    if is_start(front) && crate::hotkey::start_would_be_unasked() {
+        return FrontResponse::Stay;
+    }
     let shown_for_ms = unsafe { GetTickCount64() }.saturating_sub(SHOWN_AT_TICK.load(Ordering::Relaxed));
     if LAUNCHER_HAS_BEEN_IN_FRONT.load(Ordering::Relaxed) || shown_for_ms >= FOCUS_ATTEMPT_WINDOW.as_millis() as u64 {
         FrontResponse::Hide
@@ -139,6 +144,7 @@ pub fn spawn(launcher: HWND, glass: Option<HWND>) {
             let mut foreground: Option<HWINEVENTHOOK> = None;
             let mut front_poll: Option<usize> = None;
             let mut last_front = HWND::default();
+            let mut escape_sent_at: u64 = 0;
             let start_front_poll = |poll: &mut Option<usize>, last: &mut HWND| {
                 if let Some(timer) = poll.take() {
                     let _ = KillTimer(None, timer);
@@ -197,19 +203,23 @@ pub fn spawn(launcher: HWND, glass: Option<HWND>) {
                             front_poll = None;
                         } else {
                             let front = GetForegroundWindow();
+                            let start_unasked = is_start(front) && crate::hotkey::start_would_be_unasked();
                             if front != last_front {
                                 event_log::write(format_args!(
                                     "after {after}: {} in front, {elapsed} ms later",
                                     event_log::describe_window(front)
                                 ));
                                 last_front = front;
-                                if after == "showing"
-                                    && crate::hotkey::keeps_start_closed()
-                                    && !crate::hotkey::windows_key_passed_on_since(since)
-                                    && is_start(front)
-                                {
-                                    event_log::write("Start came to the front though Windows saw no Windows key; closing it with Escape");
-                                    close_start();
+                                if start_unasked {
+                                    event_log::write("Start opened by itself after a Win tap; closing it with Escape");
+                                    escape_sent_at = 0;
+                                }
+                            }
+                            let now = GetTickCount64();
+                            if start_unasked && now.saturating_sub(escape_sent_at) >= ESCAPE_REPEAT_MS {
+                                close_start();
+                                escape_sent_at = now;
+                                if SHOWING.load(Ordering::Relaxed) {
                                     signal::request_focus();
                                 }
                             }
@@ -245,13 +255,14 @@ pub fn recheck_front_window() {
     WATCH_THREAD.post(RECHECK_FRONT_WINDOW_MESSAGE);
 }
 
-/// Start, or Search, which hosts Start on newer Windows 11.
-/// Start has keyboard focus while it is in front, so an Escape sent now reaches it.
+/// Start has keyboard focus while it is in front, so an Escape sent now reaches it. One
+/// sent the moment Start comes to the front can arrive before Start takes keys.
 fn close_start() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_ESCAPE};
     crate::hotkey::send_keys([(VK_ESCAPE.0, KEYBD_EVENT_FLAGS(0)), (VK_ESCAPE.0, KEYEVENTF_KEYUP)]);
 }
 
+/// Start, or Search, which hosts Start on newer Windows 11.
 fn is_start(hwnd: HWND) -> bool {
     matches!(event_log::program_of(hwnd).as_str(), "SearchHost.exe" | "StartMenuExperienceHost.exe")
 }
