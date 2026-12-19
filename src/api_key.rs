@@ -15,7 +15,6 @@ use windows::{
 /// The credential's name, as Credential Manager lists it.
 const CREDENTIAL_NAME: &str = "Launcher/Anthropic API key";
 
-/// The key in test mode, which never touches Credential Manager.
 static IN_MEMORY_KEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 /// Keeps the key in memory instead of Credential Manager (test mode), starting with

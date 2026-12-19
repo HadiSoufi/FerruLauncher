@@ -10,10 +10,9 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
-                DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE, DWMWA_BORDER_COLOR,
-                DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea,
-                DwmSetWindowAttribute,
+                DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+                DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+                DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
             },
             Gdi::{
                 BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CombineRgn, CreateCompatibleDC,
@@ -63,18 +62,16 @@ pub(crate) fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value:
 
 /// No rounded corners and no 1px border.
 pub(crate) fn remove_dwm_border(hwnd: HWND) {
-    set_attribute::<DWM_WINDOW_CORNER_PREFERENCE>(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
-    set_attribute::<u32>(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
+    set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
+    set_attribute(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
 }
 
-/// Turns off everything DWM would draw for the window (system backdrop, rounded frame
-/// corners, the 1px border, an accent blur, a frame extended over the content, the
-/// open and close animations) so only what the launcher draws is visible.
-/// Call after `make_launcher_window`: shell mods such as Windhawk's restyle windows that
-/// have a caption and a system menu.
+/// Turns off everything DWM would draw for the window, so only what the launcher draws is
+/// visible. Call after `make_launcher_window`: shell mods such as Windhawk's restyle windows
+/// that have a caption and a system menu.
 pub fn turn_off_dwm_frame(hwnd: HWND) {
     remove_dwm_border(hwnd);
-    set_attribute::<DWM_SYSTEMBACKDROP_TYPE>(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE);
+    set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_NONE);
     turn_off_animations(hwnd);
     turn_off_accent_blur(hwnd);
     unsafe {
@@ -98,7 +95,7 @@ pub fn animations_enabled() -> bool {
 
 /// Stops DWM animating the window when it is shown or hidden.
 pub fn turn_off_animations(hwnd: HWND) {
-    set_attribute::<BOOL>(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &BOOL(1));
+    set_attribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &BOOL(1));
 }
 
 /// Sets the window's accent policy (undocumented, user32's SetWindowCompositionAttribute)
@@ -144,10 +141,9 @@ pub struct RoundedRect {
     pub corner_radius: f32,
 }
 
-/// The window exists only inside these shapes (a window region): clicks elsewhere go
-/// to the windows behind it. A region has hard edges, and CreateRoundRectRgn's corners
-/// are only roughly circular, so each shape is grown by `GROWTH` pixels to keep egui's
-/// anti-aliased edge whole; what lies between is transparent.
+/// The window exists only inside these shapes (a window region), so clicks elsewhere go to
+/// the windows behind. Each shape is grown by `GROWTH` pixels, as a region's hard edges and
+/// CreateRoundRectRgn's rough corners would cut egui's anti-aliased edge.
 pub fn clip_to_shapes(hwnd: HWND, shapes: &[RoundedRect]) {
     const GROWTH: f32 = 3.0;
     unsafe {
@@ -466,9 +462,9 @@ pub fn take_focus(hwnd: HWND, allow_alt: bool) -> FocusResult {
             return FocusResult::TookWithAttachedInput;
         }
         if allow_alt {
-            crate::hotkey::send_keys(&[(VK_MENU.0, KEYBD_EVENT_FLAGS(0))]);
+            crate::hotkey::send_keys([(VK_MENU.0, KEYBD_EVENT_FLAGS(0))]);
             let _ = SetForegroundWindow(hwnd);
-            crate::hotkey::send_keys(&[(VK_MENU.0, KEYEVENTF_KEYUP)]);
+            crate::hotkey::send_keys([(VK_MENU.0, KEYEVENTF_KEYUP)]);
         }
         if GetForegroundWindow() == hwnd { FocusResult::TookWithAltHeld } else { FocusResult::Refused }
     }

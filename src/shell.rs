@@ -5,7 +5,9 @@ use crate::config::LaunchTarget;
 use windows::{
     Win32::{
         Foundation::{PROPERTYKEY, SIZE},
-        Graphics::Gdi::{BITMAP, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ},
+        Graphics::Gdi::{
+            BITMAP, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+        },
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree},
             Registry::{
@@ -28,7 +30,7 @@ use windows::{
     core::{HSTRING, Interface, PCWSTR, PWSTR, w},
 };
 
-/// One entry of the Applications folder.
+/// An app to list: an entry of the Applications folder, or a Steam game.
 #[derive(Clone, Debug)]
 pub struct InstalledApp {
     pub name: String,

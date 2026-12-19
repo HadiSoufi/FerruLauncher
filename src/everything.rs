@@ -119,12 +119,9 @@ impl Everything {
     }
 
     fn connect(&mut self, instance: &str) -> Result<*mut c_void, String> {
-        if let Some(c) = &self.connection {
-            if c.instance == instance {
-                return Ok(c.client);
-            }
-            unsafe { (self.sdk.destroy_client)(c.client) };
-            self.connection = None;
+        match &self.connection {
+            Some(c) if c.instance == instance => return Ok(c.client),
+            _ => self.drop_connection(),
         }
         let name = HSTRING::from(instance);
         let name_ptr = if instance.is_empty() { std::ptr::null() } else { name.as_ptr() };

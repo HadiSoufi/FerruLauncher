@@ -55,14 +55,11 @@ thread_local! {
 }
 
 /// Sends these key events as if typed.
-pub(crate) fn send_keys(keys: &[(u16, KEYBD_EVENT_FLAGS)]) {
-    let inputs: Vec<INPUT> = keys
-        .iter()
-        .map(|&(vk, flags)| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
-        })
-        .collect();
+pub(crate) fn send_keys<const N: usize>(keys: [(u16, KEYBD_EVENT_FLAGS); N]) {
+    let inputs = keys.map(|(vk, flags)| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+    });
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
@@ -70,7 +67,7 @@ pub(crate) fn send_keys(keys: &[(u16, KEYBD_EVENT_FLAGS)]) {
 fn release_without_effect(modifier_vk: u16) {
     let extended = [VK_LWIN.0, VK_RWIN.0, VK_RMENU.0, VK_RCONTROL.0].contains(&modifier_vk);
     let release = if extended { KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY } else { KEYEVENTF_KEYUP };
-    send_keys(&[(UNASSIGNED_KEY, KEYBD_EVENT_FLAGS(0)), (UNASSIGNED_KEY, KEYEVENTF_KEYUP), (modifier_vk, release)]);
+    send_keys([(UNASSIGNED_KEY, KEYBD_EVENT_FLAGS(0)), (UNASSIGNED_KEY, KEYEVENTF_KEYUP), (modifier_vk, release)]);
 }
 
 /// The recorder's decision on a key, while one is recording or finishing.
@@ -199,7 +196,6 @@ fn store(hotkeys: &Hotkeys) {
     *lock(&SHORTCUT) = Some(hotkeys.launch_with);
 }
 
-/// Starts the hotkey thread.
 pub fn spawn(hotkeys: &Hotkeys) {
     store(hotkeys);
     std::thread::Builder::new()
