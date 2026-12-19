@@ -6,7 +6,7 @@
 use crate::{
     config::Hotkeys,
     dismiss, event_log,
-    shortcut::{KeyDecision, Modifier, Recorder, RecordingOutcome, Shortcut, TapDetector, TapKeyRelease},
+    shortcut::{self, KeyDecision, Modifier, Recorder, RecordingOutcome, Shortcut, TapDetector, TapKeyRelease},
     signal::{self, Mailbox, MessageThread, ToggleSource, lock},
 };
 use std::{
@@ -103,6 +103,7 @@ fn release_without_effect(modifier_vk: u16) {
     send_keys([(UNASSIGNED_KEY, KEYBD_EVENT_FLAGS(0)), (UNASSIGNED_KEY, KEYEVENTF_KEYUP), (modifier_vk, release)]);
 }
 
+const NO_KEY: u16 = 0xFF;
 const KEY_L: u16 = 0x4C;
 
 /// While Start is kept closed, holds a Windows key press back from Windows until another
@@ -129,7 +130,10 @@ fn hold_back_windows_key(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         return press != WinPress::PassedOn;
     }
     let WinPress::HeldBack(windows_key) = press else { return false };
-    if !down {
+    // A modifier joining goes to Windows alone and Win stays held back, so a mash that
+    // catches Ctrl or Alt does not hand Windows a Win press. 0xFF is no key (some
+    // keyboards send it for Fn).
+    if !down || Modifier::of_key(vk).is_some() || vk == NO_KEY {
         return false;
     }
     if vk == KEY_L {
@@ -141,6 +145,7 @@ fn hold_back_windows_key(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         return true;
     }
     WIN_PRESS.set(WinPress::PassedOn);
+    event_log::write(format_args!("Win+{} passed on to Windows", shortcut::key_name(vk)));
     let extended = if info.flags.0 & LLKHF_EXTENDED.0 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
     send_keys([(windows_key, KEYEVENTF_EXTENDEDKEY), (vk, extended)]);
     true

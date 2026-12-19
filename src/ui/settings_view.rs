@@ -65,7 +65,7 @@ impl Page {
             Page::General => "General",
             Page::Appearance => "Appearance",
             Page::Search => "Search",
-            Page::Answers => "Answers",
+            Page::Answers => "AI answers",
             Page::Pinned => "Pinned",
         }
     }
@@ -353,7 +353,7 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let key_error = app.api_key_error.clone();
     let answers = &mut app.config.answers;
     card(ui, p, |rows| {
-        rows.row("Show answers", |ui| {
+        rows.row("Show AI answers", |ui| {
             toggle(ui, p, &mut answers.enabled);
             if answers.enabled && !key_found {
                 ui.label(egui::RichText::new("Needs an API key").font(theme::text(13.0)).color(p.warning));
@@ -406,10 +406,10 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
     fold(ui, Id::unique("answer behaviour card"), answers.enabled, |ui| {
         card(ui, p, |rows| {
-            rows.row("Ask automatically", |ui| {
+            rows.row("Ask AI as you type", |ui| {
                 toggle(ui, p, &mut answers.ask_automatically);
             });
-            rows.block("Position", |ui| {
+            rows.block("Answer position", |ui| {
                 let options = [
                     (AnswerPosition::AboveSearch, "Above search"),
                     (AnswerPosition::BetweenSearchAndResults, "Below search"),
