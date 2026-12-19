@@ -19,11 +19,6 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 /// The model that answers, as the launcher names it to the user.
 pub const MODEL_NAME: &str = "Claude Haiku 5.5";
 
-/// Room for a few paragraphs; the card scrolls past its height.
-const MAX_ANSWER_TOKENS: i64 = 2048;
-/// Room for a longer reply in a chat.
-const MAX_CHAT_REPLY_TOKENS: i64 = 4096;
-
 /// Time allowed for each attempt to get the reply's headers.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -83,10 +78,35 @@ pub struct Turn {
 /// What the reply is for, which sets how Claude is asked to write it.
 #[derive(Clone, Copy)]
 enum Purpose {
-    /// The card by the search box: the answer first, in a few sentences.
+    /// The card by the search box.
     Card,
-    /// A chat: as long as the question needs.
     Chat,
+}
+
+impl Purpose {
+    fn max_tokens(self) -> i64 {
+        match self {
+            Purpose::Card => 2048,
+            Purpose::Chat => 4096,
+        }
+    }
+
+    fn system_prompt(self) -> String {
+        let task = match self {
+            Purpose::Card => {
+                "You answer quick questions typed into the search box of a Windows app launcher. \
+                 The answer appears in a small card, so give it first, in plain text without Markdown, \
+                 in one to three sentences, or a short list when the question asks for steps or several things."
+            }
+            Purpose::Chat => {
+                "You are chatting with the user in a small panel of a Windows app launcher. The chat \
+                 began with a question typed into its search box. The panel shows plain text only, so \
+                 write without Markdown: no headings, bold or tables, and lists as lines starting with \
+                 a hyphen. Be direct, and as brief as the question allows."
+            }
+        };
+        format!("{task} Today is {}.", today())
+    }
 }
 
 enum Job {
@@ -186,8 +206,6 @@ async fn run_worker(
 /// ANTHROPIC_BASE_URL, never to Anthropic, and never reads the saved key.
 fn make_client(test_mode: bool) -> Result<Client, AnswerEnd> {
     let builder = if test_mode {
-        // Test mode's key store is in memory, starting from LAUNCHER_TEST_API_KEY; it never
-        // falls back to the user's own credentials, and only talks to a local stand-in.
         let Some(key) = api_key::read() else { return Err(AnswerEnd::NoKey) };
         match std::env::var("ANTHROPIC_BASE_URL") {
             Ok(url) if url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") => {
@@ -242,12 +260,8 @@ async fn stream_answer(
             Speaker::Claude => MessageParam::assistant(turn.text.clone()),
         })
         .collect();
-    let max_tokens = match purpose {
-        Purpose::Card => MAX_ANSWER_TOKENS,
-        Purpose::Chat => MAX_CHAT_REPLY_TOKENS,
-    };
-    let params = MessageCreateParams::new(Model::ClaudeHaiku5_5, messages, max_tokens)
-        .system(system_prompt(purpose))
+    let params = MessageCreateParams::new(Model::ClaudeHaiku5_5, messages, purpose.max_tokens())
+        .system(purpose.system_prompt())
         .thinking(ThinkingConfigDisabled::new())
         .output_config(OutputConfig::new().effort(EffortLevel::Low));
     let mut stream = client.messages().create_stream(params).accumulate().await.map_err(describe_call_error)?;
@@ -262,23 +276,6 @@ async fn stream_answer(
         Some(StopReason::MaxTokens) => AnswerEnd::CutOff,
         _ => AnswerEnd::Complete,
     })
-}
-
-fn system_prompt(purpose: Purpose) -> String {
-    let task = match purpose {
-        Purpose::Card => {
-            "You answer quick questions typed into the search box of a Windows app launcher. \
-             The answer appears in a small card, so give it first, in plain text without Markdown, \
-             in one to three sentences, or a short list when the question asks for steps or several things."
-        }
-        Purpose::Chat => {
-            "You are chatting with the user in a small panel of a Windows app launcher. The chat \
-             began with a question typed into its search box. The panel shows plain text only, so \
-             write without Markdown: no headings, bold or tables, and lists as lines starting with \
-             a hyphen. Be direct, and as brief as the question allows."
-        }
-    };
-    format!("{task} Today is {}.", today())
 }
 
 /// Today's date as "Friday 18 December 2026".
