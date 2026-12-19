@@ -348,7 +348,7 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             toggle(ui, p, &mut answers.enabled);
         });
         rows.shown_when(answers.enabled, |rows| {
-            rows.row("Ask automatically", Some("Answer questions as you type. Press Tab to ask about anything"), |ui| {
+            rows.row("Ask automatically", Some("Answer searches phrased as questions"), |ui| {
                 toggle(ui, p, &mut answers.ask_automatically);
             });
             rows.block("Position", None, |ui| {
