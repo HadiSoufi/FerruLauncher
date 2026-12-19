@@ -1,12 +1,15 @@
 //! The shortcut that opens the launcher: a modifier key tapped on its own, or modifier
 //! keys held with another key. Its names and its form in the settings file ("Win",
-//! "Alt+Space", "Ctrl+Shift+K"), and `Recorder`, which turns the keys the keyboard hook
-//! sees into a shortcut.
+//! "Alt+Space", "Ctrl+Shift+K"), and the keyboard hook's key logic: `TapDetector`, which
+//! tells a tap of the launch key, and `Recorder`, which turns the keys pressed into a shortcut.
 
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24, VK_HOME, VK_INSERT,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24, VK_HOME, VK_INSERT,
     VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9, VK_OEM_1, VK_OEM_2,
     VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
     VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SNAPSHOT,
@@ -50,42 +53,51 @@ impl Modifier {
     pub fn acts_when_pressed_alone(self) -> bool {
         matches!(self, Modifier::Win | Modifier::Alt)
     }
+
+    /// Its RegisterHotKey flag, which is also its bit in `Modifiers`.
+    fn flag(self) -> HOT_KEY_MODIFIERS {
+        match self {
+            Modifier::Ctrl => MOD_CONTROL,
+            Modifier::Alt => MOD_ALT,
+            Modifier::Shift => MOD_SHIFT,
+            Modifier::Win => MOD_WIN,
+        }
+    }
 }
 
-/// Which modifier keys are held.
+/// Which modifier keys are held, as RegisterHotKey's modifier flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Modifiers {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub win: bool,
-}
+pub struct Modifiers(HOT_KEY_MODIFIERS);
 
 impl Modifiers {
-    pub fn has(&self, modifier: Modifier) -> bool {
-        match modifier {
-            Modifier::Ctrl => self.ctrl,
-            Modifier::Alt => self.alt,
-            Modifier::Shift => self.shift,
-            Modifier::Win => self.win,
-        }
+    pub fn has(self, modifier: Modifier) -> bool {
+        self.0.contains(modifier.flag())
     }
 
     pub fn set(&mut self, modifier: Modifier, held: bool) {
-        match modifier {
-            Modifier::Ctrl => self.ctrl = held,
-            Modifier::Alt => self.alt = held,
-            Modifier::Shift => self.shift = held,
-            Modifier::Win => self.win = held,
+        if held {
+            self.0 |= modifier.flag();
+        } else {
+            self.0 &= !modifier.flag();
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        !(self.ctrl || self.alt || self.shift || self.win)
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
     }
 
-    fn held(self) -> impl Iterator<Item = Modifier> {
+    pub fn hotkey_flags(self) -> HOT_KEY_MODIFIERS {
+        self.0
+    }
+
+    fn iter(self) -> impl Iterator<Item = Modifier> {
         Modifier::ALL.into_iter().filter(move |m| self.has(*m))
+    }
+}
+
+impl FromIterator<Modifier> for Modifiers {
+    fn from_iter<I: IntoIterator<Item = Modifier>>(modifiers: I) -> Self {
+        Self(modifiers.into_iter().fold(HOT_KEY_MODIFIERS::default(), |flags, m| flags | m.flag()))
     }
 }
 
@@ -120,7 +132,7 @@ impl Shortcut {
         match self {
             Shortcut::Tap(modifier) => vec![modifier.name().to_string()],
             Shortcut::Combination { modifiers, key } => {
-                modifiers.held().map(|m| m.name().to_string()).chain(std::iter::once(key_name(*key))).collect()
+                modifiers.iter().map(|m| m.name().to_string()).chain(std::iter::once(key_name(*key))).collect()
             }
         }
     }
@@ -151,11 +163,10 @@ impl TryFrom<String> for Shortcut {
             return Ok(Shortcut::Tap(modifier));
         }
         let Some((key, held)) = parts.split_last() else { return Err(format!("no keys in shortcut {text:?}")) };
-        let mut modifiers = Modifiers::default();
-        for name in held {
-            let modifier = modifier_named(name).ok_or_else(|| format!("{name:?} in shortcut {text:?} is not Ctrl, Alt, Shift or Win"))?;
-            modifiers.set(modifier, true);
-        }
+        let modifiers = held
+            .iter()
+            .map(|name| modifier_named(name).ok_or_else(|| format!("{name:?} in shortcut {text:?} is not Ctrl, Alt, Shift or Win")))
+            .collect::<Result<Modifiers, _>>()?;
         let key = key_from_name(key).ok_or_else(|| format!("unknown key {key:?} in shortcut {text:?}"))?;
         Ok(Shortcut::Combination { modifiers, key })
     }
@@ -248,8 +259,7 @@ pub enum KeyDecision {
     PassOn,
     /// Kept from Windows and every app.
     Swallow,
-    /// The release of Win or Alt, which Windows would act on (Start, the menu bar): it is
-    /// swallowed, and an unassigned key and a fresh release are sent in its place.
+    /// The release of Win or Alt, which Windows would act on (Start, the menu bar).
     ReleaseWithoutEffect,
 }
 
@@ -265,8 +275,8 @@ pub struct Recorder {
     outcome: Option<RecordingOutcome>,
     /// The recorded key, whose release is swallowed like its press.
     swallow_release_of: Option<u16>,
-    /// Win and Alt held when a combination was recorded. Windows saw them go down but
-    /// not the swallowed key, so it would act on their release.
+    /// Win and Alt held when a combination was recorded: Windows did not see the
+    /// swallowed key, so it would act on their release.
     release_without_effect: Modifiers,
 }
 
@@ -298,7 +308,7 @@ impl Recorder {
             self.outcome = Some(RecordingOutcome::Cancelled);
         } else {
             self.outcome = Some(RecordingOutcome::Recorded(Shortcut::Combination { modifiers: self.held, key: vk }));
-            self.release_without_effect = Modifiers { win: self.held.win, alt: self.held.alt, ..Modifiers::default() };
+            self.release_without_effect = self.held.iter().filter(|m| m.acts_when_pressed_alone()).collect();
         }
         KeyDecision::Swallow
     }
@@ -328,6 +338,74 @@ impl Recorder {
         }
         KeyDecision::PassOn
     }
+}
+
+/// Holding the tap key longer than this and releasing it is not a tap.
+const LONGEST_TAP: Duration = Duration::from_millis(800);
+
+/// Decides whether a release of the tap key was a tap on its own.
+pub(crate) struct TapDetector {
+    key: Modifier,
+    /// The key currently held (left or right), and since when.
+    held: Option<(u16, Instant)>,
+    other_key_pressed_while_held: bool,
+}
+
+impl TapDetector {
+    pub(crate) fn new(key: Modifier) -> Self {
+        Self { key, held: None, other_key_pressed_while_held: false }
+    }
+
+    pub(crate) fn key(&self) -> Modifier {
+        self.key
+    }
+
+    fn is_tap_key(&self, vk: u16) -> bool {
+        Modifier::of_key(vk) == Some(self.key)
+    }
+
+    pub(crate) fn on_key_down(&mut self, vk: u16, now: Instant) {
+        if self.is_tap_key(vk) {
+            // Key repeat sends more presses while held; only the first one starts a tap.
+            if self.held.is_none() {
+                self.held = Some((vk, now));
+                self.other_key_pressed_while_held = false;
+            }
+        } else if self.held.is_some() {
+            self.other_key_pressed_while_held = true;
+        }
+    }
+
+    /// What releasing this key ends; None when it is not the tap key.
+    pub(crate) fn on_key_up(&mut self, vk: u16, now: Instant) -> Option<TapKeyRelease> {
+        if !self.is_tap_key(vk) {
+            return None;
+        }
+        Some(match self.held.take() {
+            Some((held_vk, since)) if held_vk == vk => {
+                let held = now.duration_since(since);
+                if self.other_key_pressed_while_held {
+                    TapKeyRelease::WithAnotherKey
+                } else if held > LONGEST_TAP {
+                    TapKeyRelease::HeldTooLong { held }
+                } else {
+                    TapKeyRelease::Tap { held }
+                }
+            }
+            _ => TapKeyRelease::WithoutItsPress,
+        })
+    }
+}
+
+/// How a press of the tap key ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TapKeyRelease {
+    Tap { held: Duration },
+    HeldTooLong { held: Duration },
+    /// Part of a shortcut such as Win+E.
+    WithAnotherKey,
+    /// The press was not seen, or was of the key on the other side.
+    WithoutItsPress,
 }
 
 #[cfg(test)]
@@ -381,7 +459,7 @@ mod tests {
         r.on_key_down(VK_LWIN.0);
         r.on_key_down(VK_LSHIFT.0);
         assert_eq!(r.on_key_down(KEY_K), KeyDecision::Swallow);
-        let expected = Shortcut::Combination { modifiers: Modifiers { win: true, shift: true, ..Modifiers::default() }, key: KEY_K };
+        let expected = Shortcut::Combination { modifiers: [Modifier::Win, Modifier::Shift].into_iter().collect(), key: KEY_K };
         assert_eq!(r.outcome(), Some(RecordingOutcome::Recorded(expected)));
         assert!(!r.finished());
         assert_eq!(r.on_key_up(KEY_K), KeyDecision::Swallow);
@@ -421,5 +499,97 @@ mod tests {
         r.on_key_down(KEY_K);
         assert_eq!(r.on_key_down(b'J' as u16), KeyDecision::PassOn);
         assert_eq!(r.on_key_up(b'J' as u16), KeyDecision::PassOn);
+    }
+
+    const KEY_A: u16 = b'A' as u16;
+
+    fn tap(release: Option<TapKeyRelease>) -> bool {
+        matches!(release, Some(TapKeyRelease::Tap { .. }))
+    }
+
+    fn at(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    fn win() -> TapDetector {
+        TapDetector::new(Modifier::Win)
+    }
+
+    #[test]
+    fn windows_key_alone_is_a_tap() {
+        let mut d = win();
+        let t = Instant::now();
+        d.on_key_down(VK_LWIN.0, t);
+        assert!(tap(d.on_key_up(VK_LWIN.0, at(t, 120))));
+    }
+
+    #[test]
+    fn windows_key_with_another_key_is_not_a_tap() {
+        let mut d = win();
+        let t = Instant::now();
+        d.on_key_down(VK_LWIN.0, t);
+        d.on_key_down(KEY_A, at(t, 50));
+        d.on_key_up(KEY_A, at(t, 80));
+        assert!(!tap(d.on_key_up(VK_LWIN.0, at(t, 120))));
+    }
+
+    #[test]
+    fn key_repeat_while_held_does_not_restart_the_tap() {
+        let mut d = win();
+        let t = Instant::now();
+        d.on_key_down(VK_LWIN.0, t);
+        d.on_key_down(VK_LWIN.0, at(t, 500));
+        d.on_key_down(VK_LWIN.0, at(t, 700));
+        assert!(!tap(d.on_key_up(VK_LWIN.0, at(t, 900))), "held 900ms in total, longer than a tap");
+    }
+
+    #[test]
+    fn long_hold_is_not_a_tap() {
+        let mut d = win();
+        let t = Instant::now();
+        d.on_key_down(VK_RWIN.0, t);
+        assert!(!tap(d.on_key_up(VK_RWIN.0, at(t, 1500))));
+    }
+
+    #[test]
+    fn next_tap_after_a_combination_still_counts() {
+        let mut d = win();
+        let t = Instant::now();
+        d.on_key_down(VK_LWIN.0, t);
+        d.on_key_down(KEY_A, at(t, 20));
+        assert!(!tap(d.on_key_up(VK_LWIN.0, at(t, 60))));
+        d.on_key_down(VK_LWIN.0, at(t, 300));
+        assert!(tap(d.on_key_up(VK_LWIN.0, at(t, 380))));
+    }
+
+    #[test]
+    fn a_release_says_why_it_was_not_a_tap() {
+        let mut d = win();
+        let t = Instant::now();
+        d.on_key_down(VK_LWIN.0, t);
+        assert_eq!(d.on_key_up(VK_LWIN.0, at(t, 900)), Some(TapKeyRelease::HeldTooLong { held: Duration::from_millis(900) }));
+        d.on_key_down(VK_LWIN.0, at(t, 1000));
+        d.on_key_down(KEY_A, at(t, 1020));
+        assert_eq!(d.on_key_up(VK_LWIN.0, at(t, 1100)), Some(TapKeyRelease::WithAnotherKey));
+        assert_eq!(d.on_key_up(KEY_A, at(t, 1120)), None);
+    }
+
+    #[test]
+    fn release_without_press_is_not_a_tap() {
+        let mut d = win();
+        assert!(!tap(d.on_key_up(VK_LWIN.0, Instant::now())));
+    }
+
+    #[test]
+    fn another_modifier_can_be_the_tap_key() {
+        let mut d = TapDetector::new(Modifier::Ctrl);
+        let t = Instant::now();
+        d.on_key_down(VK_LWIN.0, t);
+        assert_eq!(d.on_key_up(VK_LWIN.0, at(t, 50)), None, "Win is not the tap key");
+        d.on_key_down(VK_LCONTROL.0, at(t, 100));
+        assert!(tap(d.on_key_up(VK_LCONTROL.0, at(t, 180))));
+        d.on_key_down(VK_LCONTROL.0, at(t, 300));
+        d.on_key_down(VK_LSHIFT.0, at(t, 320));
+        assert!(!tap(d.on_key_up(VK_LCONTROL.0, at(t, 380))), "Ctrl+Shift is not a Ctrl tap");
     }
 }

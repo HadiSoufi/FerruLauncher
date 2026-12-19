@@ -2,71 +2,56 @@
 //! Manager as a generic credential. In test mode it is kept in memory only, so tests
 //! never read or change the real one.
 
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use crate::signal::lock;
+use std::sync::{Mutex, OnceLock};
 use windows::{
     Win32::Security::Credentials::{
         CRED_FLAGS, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
         CredWriteW,
     },
-    core::{PCWSTR, PWSTR},
+    core::{HSTRING, PWSTR, w},
 };
 
 /// The credential's name, as Credential Manager lists it.
 const CREDENTIAL_NAME: &str = "Launcher/Anthropic API key";
 
-static IN_MEMORY_ONLY: AtomicBool = AtomicBool::new(false);
-static IN_MEMORY_KEY: Mutex<Option<String>> = Mutex::new(None);
+/// The key in test mode, which never touches Credential Manager.
+static IN_MEMORY_KEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 /// Keeps the key in memory instead of Credential Manager (test mode), starting with
 /// `initial`. Call before anything reads it.
 pub fn keep_in_memory_only(initial: Option<String>) {
-    IN_MEMORY_ONLY.store(true, Ordering::Relaxed);
-    if let Ok(mut key) = IN_MEMORY_KEY.lock() {
-        *key = initial;
-    }
-}
-
-fn in_memory_only() -> bool {
-    IN_MEMORY_ONLY.load(Ordering::Relaxed)
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
+    let _ = IN_MEMORY_KEY.set(Mutex::new(initial));
 }
 
 pub fn read() -> Option<String> {
-    if in_memory_only() {
-        return IN_MEMORY_KEY.lock().ok()?.clone();
+    match IN_MEMORY_KEY.get() {
+        Some(key) => lock(key).clone(),
+        None => read_credential(CREDENTIAL_NAME),
     }
-    read_credential(CREDENTIAL_NAME)
 }
 
 pub fn save(key: &str) -> Result<(), String> {
-    if in_memory_only() {
-        *IN_MEMORY_KEY.lock().map_err(|e| e.to_string())? = Some(key.to_string());
-        return Ok(());
+    match IN_MEMORY_KEY.get() {
+        Some(stored) => {
+            *lock(stored) = Some(key.to_string());
+            Ok(())
+        }
+        None => write_credential(CREDENTIAL_NAME, key),
     }
-    write_credential(CREDENTIAL_NAME, key)
 }
 
 pub fn remove() {
-    if in_memory_only() {
-        if let Ok(mut key) = IN_MEMORY_KEY.lock() {
-            *key = None;
-        }
-        return;
+    match IN_MEMORY_KEY.get() {
+        Some(stored) => *lock(stored) = None,
+        None => delete_credential(CREDENTIAL_NAME),
     }
-    delete_credential(CREDENTIAL_NAME);
 }
 
 fn read_credential(name: &str) -> Option<String> {
-    let name = wide(name);
     let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
     unsafe {
-        CredReadW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None, &mut credential).ok()?;
+        CredReadW(&HSTRING::from(name), CRED_TYPE_GENERIC, None, &mut credential).ok()?;
         let c = &*credential;
         let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
         let key = String::from_utf8(blob.to_vec()).ok();
@@ -76,26 +61,24 @@ fn read_credential(name: &str) -> Option<String> {
 }
 
 fn write_credential(name: &str, secret: &str) -> Result<(), String> {
-    let mut name = wide(name);
-    let mut user = wide("Anthropic API");
-    let mut blob = secret.as_bytes().to_vec();
+    let name = HSTRING::from(name);
+    // CredWriteW reads these through mutable pointers without writing to them.
     let credential = CREDENTIALW {
         Flags: CRED_FLAGS(0),
         Type: CRED_TYPE_GENERIC,
-        TargetName: PWSTR(name.as_mut_ptr()),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
+        TargetName: PWSTR(name.as_ptr().cast_mut()),
+        CredentialBlobSize: secret.len() as u32,
+        CredentialBlob: secret.as_ptr().cast_mut(),
         Persist: CRED_PERSIST_LOCAL_MACHINE,
-        UserName: PWSTR(user.as_mut_ptr()),
+        UserName: PWSTR(w!("Anthropic API").0.cast_mut()),
         ..Default::default()
     };
     unsafe { CredWriteW(&credential, 0) }.map_err(|e| format!("Couldn't save the key in Credential Manager: {}", e.message()))
 }
 
 fn delete_credential(name: &str) {
-    let name = wide(name);
     unsafe {
-        let _ = CredDeleteW(PCWSTR(name.as_ptr()), CRED_TYPE_GENERIC, None);
+        let _ = CredDeleteW(&HSTRING::from(name), CRED_TYPE_GENERIC, None);
     }
 }
 
