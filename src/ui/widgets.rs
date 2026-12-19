@@ -139,13 +139,15 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: Palette, value: &mut T, op
     const INSET: f32 = 3.0;
     const LABEL_PADDING: f32 = 14.0;
     let font = theme::text(13.0);
-    let widths: Vec<f32> = match fill_width {
-        Some(width) => vec![(width - 2.0 * INSET) / options.len() as f32; options.len()],
-        None => options
-            .iter()
-            .map(|(_, label)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), p.text).size().x + 2.0 * LABEL_PADDING)
-            .collect(),
-    };
+    let mut widths: Vec<f32> = options
+        .iter()
+        .map(|(_, label)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), p.text).size().x + 2.0 * LABEL_PADDING)
+        .collect();
+    // Filling a width, each segment gets an equal share of the room its label leaves.
+    if let Some(width) = fill_width {
+        let extra = (width - 2.0 * INSET - widths.iter().sum::<f32>()) / options.len() as f32;
+        widths.iter_mut().for_each(|segment| *segment += extra);
+    }
     let (rect, pill) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * INSET, HEIGHT), Sense::hover());
     ui.painter().rect_stroke(rect, CornerRadius::same((HEIGHT / 2.0) as u8), Stroke::new(1.0, p.hairline), StrokeKind::Inside);
     let ctx = ui.ctx().clone();

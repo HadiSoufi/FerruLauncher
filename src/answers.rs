@@ -79,6 +79,11 @@ impl Provider {
         }
     }
 
+    /// Whether the provider's environment variable holds a key.
+    pub fn key_in_environment(self) -> bool {
+        self.key_variable().is_some_and(|variable| std::env::var(variable).is_ok_and(|key| !key.trim().is_empty()))
+    }
+
     /// The environment variable read when no key is saved.
     fn key_variable(self) -> Option<&'static str> {
         match self {

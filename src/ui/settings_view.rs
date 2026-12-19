@@ -342,17 +342,70 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
 }
 
 fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    const MODEL_FIELD_WIDTH: f32 = 230.0;
-    const FIELD_HEIGHT: f32 = 28.0;
     let p = app.palette;
-    let key_saved = app.saved_keys.contains(&app.config.answers.source.provider);
+    let provider = app.config.answers.source.provider;
+    let key_saved = app.saved_keys.contains(&provider);
+    let key_found = match provider {
+        Provider::Custom => true,
+        Provider::Anthropic => key_saved || !app.no_key_found,
+        _ => key_saved || provider.key_in_environment(),
+    };
     let key_error = app.api_key_error.clone();
     let answers = &mut app.config.answers;
     card(ui, p, |rows| {
-        rows.row("Answers", |ui| {
+        rows.row("Show answers", |ui| {
             toggle(ui, p, &mut answers.enabled);
+            if answers.enabled && !key_found {
+                ui.label(egui::RichText::new("Needs an API key").font(theme::text(13.0)).color(p.warning));
+            }
         });
-        rows.shown_when(answers.enabled, |rows| {
+    });
+    let source = &mut answers.source;
+    fold(ui, Id::unique("answer source card"), answers.enabled, |ui| {
+        card(ui, p, |rows| {
+            rows.bare(|ui| {
+                let options = Provider::ALL.map(|provider| (provider, provider.name()));
+                segmented(ui, p, &mut source.provider, &options, Some(ui.available_width()));
+            });
+            if source.provider != provider {
+                source.model.clear();
+            }
+            rows.shown_when(source.provider == Provider::Custom, |rows| {
+                rows.row("Server", |ui| {
+                    ui.add(field(&mut source.server_url, "http://localhost:11434/v1", FIELD_WIDTH));
+                });
+            });
+            rows.row("Model", |ui| {
+                let hint = match source.provider.default_model() {
+                    "" => "Model ID",
+                    model => model,
+                };
+                ui.add(field(&mut source.model, hint, FIELD_WIDTH));
+            });
+            if key_saved {
+                rows.row("API key", |ui| {
+                    if button(ui, p, "Remove").clicked() {
+                        actions.push(Action::RemoveApiKey);
+                    }
+                    ui.label(egui::RichText::new("Saved").font(theme::text(13.0)).color(p.text_muted));
+                });
+            } else {
+                rows.row_with_warning("API key", key_error.as_deref(), |ui| {
+                    let id = Id::unique("typed api key").with(source.provider);
+                    let mut typed: String = ui.data_mut(|d| d.get_temp(id).unwrap_or_default());
+                    let save = button(ui, p, "Save");
+                    let width = FIELD_WIDTH - save.rect.width() - ui.spacing().item_spacing.x;
+                    let typed_field = ui.add(field(&mut typed, source.provider.key_hint(), width).password(true));
+                    if (save.clicked() || widgets::submitted(ui, &typed_field)) && !typed.trim().is_empty() {
+                        actions.push(Action::SaveApiKey(std::mem::take(&mut typed).trim().to_owned()));
+                    }
+                    ui.data_mut(|d| d.insert_temp(id, typed));
+                });
+            }
+        });
+    });
+    fold(ui, Id::unique("answer behaviour card"), answers.enabled, |ui| {
+        card(ui, p, |rows| {
             rows.row("Ask automatically", |ui| {
                 toggle(ui, p, &mut answers.ask_automatically);
             });
@@ -367,46 +420,19 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             });
         });
     });
-    let source = &mut answers.source;
-    fold(ui, Id::unique("answer source card"), answers.enabled, |ui| card(ui, p, |rows| {
-        rows.block("Provider", |ui| {
-            let chosen = source.provider;
-            let options = Provider::ALL.map(|provider| (provider, provider.name()));
-            segmented(ui, p, &mut source.provider, &options, Some(ui.available_width()));
-            if source.provider != chosen {
-                source.model.clear();
-            }
-        });
-        rows.shown_when(source.provider == Provider::Custom, |rows| {
-            rows.block("Server", |ui| {
-                ui.add(egui::TextEdit::singleline(&mut source.server_url).hint_text("http://localhost:11434/v1").desired_width(ui.available_width()));
-            });
-        });
-        rows.row("Model", |ui| {
-            let hint = match source.provider.default_model() {
-                "" => "Model ID",
-                model => model,
-            };
-            ui.add_sized([MODEL_FIELD_WIDTH, FIELD_HEIGHT], egui::TextEdit::singleline(&mut source.model).hint_text(hint));
-        });
-        if key_saved {
-            rows.row("API key", |ui| {
-                if button(ui, p, "Remove").clicked() {
-                    actions.push(Action::RemoveApiKey);
-                }
-            });
-        } else {
-            rows.block("API key", |ui| {
-                let id = Id::unique("typed api key").with(source.provider);
-                if let Some(key) = widgets::field_with_button(ui, p, id, source.provider.key_hint(), true, "Save") {
-                    actions.push(Action::SaveApiKey(key));
-                }
-                if let Some(reason) = &key_error {
-                    ui.label(egui::RichText::new(reason).font(theme::text(12.0)).color(p.warning));
-                }
-            });
-        }
-    }));
+}
+
+const FIELD_WIDTH: f32 = 230.0;
+const FIELD_HEIGHT: f32 = 28.0;
+
+/// A one-line text field in a settings row.
+fn field<'t>(text: &'t mut String, hint: &str, width: f32) -> egui::TextEdit<'t> {
+    egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .font(theme::text(13.0))
+        .desired_width(width)
+        .min_size(vec2(width, FIELD_HEIGHT))
+        .align(Align2::LEFT_CENTER)
 }
 
 /// A pin being dragged, and how far below its row's top the pointer took hold of it.
@@ -785,6 +811,17 @@ impl Rows<'_> {
                 ui.label(egui::RichText::new(title).font(theme::text(14.0)).color(p.text));
                 ui.add_space(9.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
+                contents(ui);
+            });
+    }
+
+    /// A control that names itself, such as a pill of the choices, across the row.
+    fn bare(&mut self, contents: impl FnOnce(&mut Ui)) {
+        self.divider();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(ROW_PADDING.x as i8, ROW_PADDING.y as i8))
+            .show(self.ui, |ui| {
+                ui.set_width(ui.available_width());
                 contents(ui);
             });
     }
