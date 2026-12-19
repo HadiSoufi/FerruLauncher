@@ -6,6 +6,7 @@ use super::{
     search_view::{self, SHAPE_RADIUS},
     theme,
     theme::glyph,
+    widgets::{self, PAGE_HEADER_HEIGHT, PAGE_HEIGHT, PAGE_PADDING, button, icon_button, segmented, slider, toggle},
 };
 use crate::{
     answers::MODEL_NAME,
@@ -19,18 +20,11 @@ use eframe::egui::{
     pos2, vec2,
 };
 
-/// The page's whole height, the same on every page, so switching pages does not resize
-/// the window; a page taller than this scrolls.
-const PAGE_HEIGHT: f32 = 500.0;
-/// Between the page's edge and what is inside it.
-const PADDING: f32 = 12.0;
 const SIDEBAR_WIDTH: f32 = 168.0;
 const SIDEBAR_GAP: f32 = 16.0;
-/// The back button and "Settings" on the left; the page's title on the right.
-const HEADER_HEIGHT: f32 = 44.0;
 const NAV_ROW_HEIGHT: f32 = 36.0;
 /// Cards and sidebar rows: concentric with the page's corners.
-const CARD_RADIUS: u8 = (SHAPE_RADIUS - PADDING) as u8;
+const CARD_RADIUS: u8 = (SHAPE_RADIUS - PAGE_PADDING) as u8;
 /// Inside a card row, around its text and control.
 const ROW_PADDING: egui::Vec2 = egui::Vec2::new(16.0, 11.0);
 /// Between a row's text and its control.
@@ -38,7 +32,6 @@ const ROW_GAP: f32 = 16.0;
 /// A row is at least this tall inside its padding, so rows with and without a
 /// description line up.
 const ROW_MIN_CONTENT_HEIGHT: f32 = 30.0;
-const SEGMENT_HEIGHT: f32 = 30.0;
 /// How far a page's contents slide as it appears, in points: up when moving down the
 /// list of pages, down when moving up it.
 const PAGE_SLIDE: f32 = 12.0;
@@ -90,10 +83,7 @@ impl Page {
 /// Draws the settings view and returns its height.
 pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> ViewHeight {
     let ctx = ui.ctx().clone();
-    let area = ui.max_rect();
-    let page_rect = Rect::from_min_size(area.min, vec2(area.width(), PAGE_HEIGHT));
-    let shape = app.glass_shape(page_rect, SHAPE_RADIUS, app.palette.outline(app.palette.hairline));
-    ui.painter().add(shape);
+    let inner = widgets::page(app, ui);
 
     let (escape, previous_page, next_page) = ctx.input_mut(|i| {
         // Ctrl+Shift+Tab first: the Ctrl+Tab pattern also matches with Shift held.
@@ -117,7 +107,6 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
         actions.push(Action::StopRecordingShortcut);
     }
 
-    let inner = page_rect.shrink(PADDING);
     let sidebar = Rect::from_min_size(inner.min, vec2(SIDEBAR_WIDTH, inner.height()));
     draw_sidebar(app, ui, sidebar, actions);
 
@@ -126,10 +115,10 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
     let (entrance, slide) = page_entrance(&ctx, app.settings_page);
     let mut title_painter = ui.painter().clone();
     title_painter.multiply_opacity(entrance);
-    let title_at = pos2(content.left() + 2.0, content.top() + HEADER_HEIGHT / 2.0 + slide);
+    let title_at = pos2(content.left() + 2.0, content.top() + PAGE_HEADER_HEIGHT / 2.0 + slide);
     title_painter.text(title_at, Align2::LEFT_CENTER, app.settings_page.title(), theme::semibold(20.0), p.text);
 
-    let body = content.with_min_y(content.top() + HEADER_HEIGHT);
+    let body = content.with_min_y(content.top() + PAGE_HEADER_HEIGHT);
     let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body.translate(vec2(0.0, slide))).layout(Layout::top_down(Align::Min)));
     body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
     body_ui.multiply_opacity(entrance);
@@ -178,20 +167,14 @@ fn page_entrance(ctx: &egui::Context, page: Page) -> (f32, f32) {
 /// The back button, "Settings", and a row per page.
 fn draw_sidebar(app: &mut LauncherApp, ui: &mut Ui, sidebar: Rect, actions: &mut Vec<Action>) {
     let p = app.palette;
-    let back_rect = Rect::from_center_size(pos2(sidebar.left() + 18.0, sidebar.top() + HEADER_HEIGHT / 2.0), vec2(32.0, 32.0));
-    let back = ui.interact(back_rect, Id::unique("settings-back"), Sense::click()).on_hover_text("Back");
-    ui.painter().circle_filled(back_rect.center(), 16.0, p.surface_hover.gamma_multiply(motion::hover(ui.ctx(), &back)));
-    ui.painter().text(back_rect.center(), Align2::CENTER_CENTER, glyph::BACK, theme::icon(13.0), p.text);
-    ui.painter().text(pos2(back_rect.right() + 8.0, back_rect.center().y), Align2::LEFT_CENTER, "Settings", theme::semibold(16.0), p.text);
-    if back.clicked() {
+    if widgets::page_header(ui, p, sidebar, "Settings", "Back") {
         actions.push(Action::CloseSettings);
     }
 
-    // The highlight slides to the chosen page, beneath the rows.
     let highlight = ui.painter().add(egui::Shape::Noop);
     let mut selected_rect = None;
     let ctx = ui.ctx().clone();
-    let mut top = sidebar.top() + HEADER_HEIGHT;
+    let mut top = sidebar.top() + PAGE_HEADER_HEIGHT;
     for page in Page::ALL {
         let rect = Rect::from_min_size(pos2(sidebar.left(), top), vec2(sidebar.width(), NAV_ROW_HEIGHT));
         top += NAV_ROW_HEIGHT + 2.0;
@@ -213,12 +196,11 @@ fn draw_sidebar(app: &mut LauncherApp, ui: &mut Ui, sidebar: Rect, actions: &mut
     if let Some(target) = selected_rect {
         let top = motion::ease(&ctx, Id::unique("settings page highlight"), target.top(), motion::QUICK);
         let rect = Rect::from_min_size(pos2(target.left(), top), target.size());
-        let bar = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 16.0));
         ui.painter().set(
             highlight,
             egui::Shape::Vec(vec![
                 egui::Shape::rect_filled(rect, CornerRadius::same(CARD_RADIUS), p.selection),
-                egui::Shape::rect_filled(bar, CornerRadius::same(2), p.accent),
+                widgets::accent_bar(p, rect, 1.5, 16.0, target.top() - top),
             ]),
         );
     }
@@ -261,7 +243,7 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let file = data_dir().join("config.toml").display().to_string();
     card(ui, p, |rows| {
         rows.row("Settings file", Detail::Path(&file), |ui| {
-            if ui.button("Show in folder").clicked() {
+            if button(ui, p, "Show in folder").clicked() {
                 actions.push(Action::RevealSettingsFile);
             }
         });
@@ -290,21 +272,18 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
         });
         rows.shown_when(appearance.backdrop == Backdrop::Glass, |rows| {
             rows.row("Opacity", None, |ui| {
-                ui.add(
-                    egui::Slider::new(&mut appearance.tint_opacity, 0.0..=1.0)
-                        .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
-                );
+                slider(ui, p, &mut appearance.tint_opacity, 0.0..=1.0, 0.01, |value| format!("{:.0}%", value * 100.0));
             });
         });
     });
     card(ui, p, |rows| {
         rows.row("Window width", None, |ui| {
             // Applied when the slider is let go: resizing the window moves the slider
-            // under the pointer, which would change the value again.
+            // under the pointer.
             let dragged_width_id = Id::unique("window width being dragged");
             let mut width = ui.data(|d| d.get_temp(dragged_width_id)).unwrap_or(appearance.width);
-            let slider = ui.add(egui::Slider::new(&mut width, 520.0..=1000.0).step_by(10.0));
-            if slider.dragged() {
+            let slider = slider(ui, p, &mut width, 520.0..=1000.0, 10.0, |value| format!("{value:.0}"));
+            if slider.is_pointer_button_down_on() {
                 ui.data_mut(|d| d.insert_temp(dragged_width_id, width));
             } else {
                 ui.data_mut(|d| d.remove::<f32>(dragged_width_id));
@@ -320,7 +299,9 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
     let search = &mut app.config.search;
     card(ui, p, |rows| {
         rows.row("Rows shown", Some("The list scrolls to the rest"), |ui| {
-            ui.add(egui::Slider::new(&mut search.rows_shown, 3..=20));
+            let mut rows_shown = search.rows_shown as f32;
+            slider(ui, p, &mut rows_shown, 3.0..=20.0, 1.0, |value| format!("{value:.0}"));
+            search.rows_shown = rows_shown as usize;
         });
     });
     section(ui, p, "Integrations", |ui| {
@@ -342,25 +323,15 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
     card(ui, p, |rows| {
         rows.shown_when(true, |rows| {
             rows.block("Excluded folders", None, |ui| {
-                let new_path_id = Id::unique("new-excluded-path");
-                let mut new_path: String = ui.data_mut(|d| d.get_temp(new_path_id).unwrap_or_default());
-                ui.horizontal(|ui| {
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut new_path).hint_text("Folder path").desired_width(ui.available_width() - 64.0),
-                    );
-                    let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Add").clicked() || submitted) && !new_path.trim().is_empty() {
-                        search.excluded_paths.insert(0, new_path.trim().to_string());
-                        new_path.clear();
-                    }
-                });
-                ui.data_mut(|d| d.insert_temp(new_path_id, new_path));
+                if let Some(path) = widgets::field_with_button(ui, p, Id::unique("new excluded folder"), "Folder path", false, "Add") {
+                    search.excluded_paths.insert(0, path);
+                }
                 let mut remove = None;
                 for (index, path) in search.excluded_paths.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(path).font(theme::text(13.0)));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(egui::RichText::new(glyph::DELETE).font(theme::icon(12.0))).on_hover_text("Remove").clicked() {
+                            if icon_button(ui, p, glyph::DELETE, "Remove").clicked() {
                                 remove = Some(index);
                             }
                         });
@@ -401,27 +372,15 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     fold(ui, Id::unique("api key card"), answers.enabled, |ui| card(ui, p, |rows| {
         if key_saved {
             rows.row("API key", Some("Stored in Windows Credential Manager"), |ui| {
-                if ui.button("Remove").clicked() {
+                if button(ui, p, "Remove").clicked() {
                     actions.push(Action::RemoveApiKey);
                 }
             });
         } else {
             rows.block("API key", Some("Create one at platform.claude.com; stored in Windows Credential Manager"), |ui| {
-                let typed_id = Id::unique("typed-api-key");
-                let mut typed: String = ui.data_mut(|d| d.get_temp(typed_id).unwrap_or_default());
-                ui.horizontal(|ui| {
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut typed)
-                            .password(true)
-                            .hint_text("sk-ant-api…")
-                            .desired_width(ui.available_width() - 64.0),
-                    );
-                    let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Save").clicked() || submitted) && !typed.trim().is_empty() {
-                        actions.push(Action::SaveApiKey(std::mem::take(&mut typed)));
-                    }
-                });
-                ui.data_mut(|d| d.insert_temp(typed_id, typed));
+                if let Some(key) = widgets::field_with_button(ui, p, Id::unique("typed api key"), "sk-ant-api…", true, "Save") {
+                    actions.push(Action::SaveApiKey(key));
+                }
                 if let Some(reason) = &key_error {
                     ui.label(egui::RichText::new(reason).font(theme::text(12.0)).color(p.warning));
                 }
@@ -496,8 +455,7 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 let mut row_ui = rows.ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
                 let mut cell = Rows { ui: &mut row_ui, p, id: rows.id, count: 0 };
                 let laid_out = cell.item(*icon, &pin.name, Detail::Path(location), |ui| {
-                    let unpin_button = egui::Button::new(egui::RichText::new(glyph::UNPIN).font(theme::icon(12.0)));
-                    if ui.add(unpin_button).on_hover_text("Unpin").clicked() {
+                    if icon_button(ui, p, glyph::UNPIN, "Unpin").clicked() {
                         unpin = Some(pin.target.clone());
                     }
                 });
@@ -890,77 +848,4 @@ fn shortcut_button(ui: &mut Ui, p: theme::Palette, shortcut: Shortcut, recording
         left = cap.right() + CAP_GAP;
     }
     response
-}
-
-/// An on/off switch.
-fn toggle(ui: &mut Ui, p: theme::Palette, on: &mut bool) -> egui::Response {
-    let (rect, mut response) = ui.allocate_exact_size(vec2(40.0, 20.0), Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    let (enabled, now_on) = (ui.is_enabled(), *on);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, now_on, ""));
-    // Off: an outline with a small grey knob at the left. On: an accent track with a
-    // white knob at the right. The knob slides and the track fills between them.
-    let ctx = ui.ctx();
-    let turned_on = motion::switch(ctx, response.id.with("on"), *on, motion::QUICK);
-    let hover = motion::hover(ctx, &response);
-    let radius = rect.height() / 2.0;
-    let corners = CornerRadius::same(radius as u8);
-    let painter = ui.painter();
-    painter.rect_filled(rect, corners, p.surface_hover.gamma_multiply(hover * (1.0 - turned_on)));
-    painter.rect_stroke(rect, corners, Stroke::new(1.0, p.text_muted.gamma_multiply(1.0 - turned_on)), StrokeKind::Inside);
-    let track = p.accent.lerp_to_gamma(p.accent.gamma_multiply(0.85), hover);
-    painter.rect_filled(rect, corners, track.gamma_multiply(turned_on));
-    let knob = pos2(egui::lerp((rect.left() + radius)..=(rect.right() - radius), turned_on), rect.center().y);
-    painter.circle_filled(knob, egui::lerp(5.0..=6.0, turned_on), p.text_muted.lerp_to_gamma(p.on_accent(), turned_on));
-    response
-}
-
-/// A pill of choices, one selected. `fill_width`: share that width equally between the
-/// choices; otherwise each is as wide as its label.
-fn segmented<T: PartialEq + Copy>(ui: &mut Ui, p: theme::Palette, value: &mut T, options: &[(T, &str)], fill_width: Option<f32>) {
-    const INSET: f32 = 3.0;
-    const LABEL_PADDING: f32 = 14.0;
-    let font = theme::text(13.0);
-    let widths: Vec<f32> = match fill_width {
-        Some(width) => vec![(width - 2.0 * INSET) / options.len() as f32; options.len()],
-        None => options
-            .iter()
-            .map(|(_, label)| ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), p.text).size().x + 2.0 * LABEL_PADDING)
-            .collect(),
-    };
-    let (rect, pill) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * INSET, SEGMENT_HEIGHT), Sense::hover());
-    let radius = CornerRadius::same((SEGMENT_HEIGHT / 2.0) as u8);
-    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.hairline), StrokeKind::Inside);
-    let ctx = ui.ctx().clone();
-
-    let mut segments = Vec::with_capacity(options.len());
-    let mut left = rect.left() + INSET;
-    for (index, width) in widths.iter().enumerate() {
-        let segment = Rect::from_min_size(pos2(left, rect.top() + INSET), vec2(*width, SEGMENT_HEIGHT - 2.0 * INSET));
-        left += width;
-        let response = ui.interact(segment, ui.scope_id().with(("segment", index)), Sense::click());
-        if response.clicked() {
-            *value = options[index].0;
-        }
-        segments.push((segment, response));
-    }
-    // Hover fills, then the accent pill sliding to the chosen choice, then the labels.
-    let inner_radius = CornerRadius::same(((SEGMENT_HEIGHT - 2.0 * INSET) / 2.0) as u8);
-    for (segment, response) in &segments {
-        ui.painter().rect_filled(*segment, inner_radius, p.surface_hover.gamma_multiply(motion::hover(&ctx, response)));
-    }
-    if let Some(chosen) = options.iter().position(|(option, _)| *option == *value) {
-        let target = segments[chosen].0;
-        let left = motion::ease(&ctx, pill.id.with("pill left"), target.left(), motion::QUICK);
-        let width = motion::ease(&ctx, pill.id.with("pill width"), target.width(), motion::QUICK);
-        ui.painter().rect_filled(Rect::from_min_size(pos2(left, target.top()), vec2(width, target.height())), inner_radius, p.accent);
-    }
-    for ((segment, response), (option, label)) in segments.iter().zip(options) {
-        let chosen = motion::switch(&ctx, response.id.with("chosen"), *value == *option, motion::QUICK);
-        let resting = if response.hovered() { p.text } else { p.text_muted };
-        ui.painter().text(segment.center(), Align2::CENTER_CENTER, *label, font.clone(), resting.lerp_to_gamma(p.on_accent(), chosen));
-    }
 }

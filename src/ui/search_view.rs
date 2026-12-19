@@ -5,6 +5,7 @@
 use super::{
     Action, ActiveShape, AnswerCard, AnswerState, FileSearchStatus, LauncherApp, ResultItem, ViewHeight, motion, theme,
     theme::{Palette, glyph},
+    widgets,
 };
 use crate::{
     answers::{AnswerEnd, MODEL_NAME},
@@ -265,10 +266,9 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
     let gear_rect = Rect::from_center_size(pos2(rect.right() - 27.0, rect.center().y), vec2(36.0, 36.0));
     let gear = ui.interact(gear_rect, Id::unique("settings-button"), Sense::click()).on_hover_text("Settings (Ctrl+,)");
     let hover = motion::hover(ui.ctx(), &gear);
-    if hover > 0.0 {
-        ui.painter().circle_filled(gear_rect.center(), 18.0, p.surface_hover.gamma_multiply(hover));
-    }
-    ui.painter().text(gear_rect.center(), Align2::CENTER_CENTER, glyph::SETTINGS, theme::icon(16.0), p.text_muted);
+    ui.painter().circle_filled(gear_rect.center(), 18.0, p.surface_hover.gamma_multiply(hover));
+    let colour = p.text_muted.lerp_to_gamma(p.text, hover);
+    widgets::turned_glyph(ui, gear_rect.center(), glyph::SETTINGS, 16.0, colour, hover * std::f32::consts::FRAC_PI_3);
     if gear.clicked() {
         actions.push(Action::OpenSettings);
     }
@@ -291,10 +291,10 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
     }
 }
 
-fn draw_icon(app: &mut LauncherApp, ui: &Ui, target: &LaunchTarget, kind: ResultKind, rect: Rect) {
+fn draw_icon(app: &mut LauncherApp, painter: &egui::Painter, target: &LaunchTarget, kind: ResultKind, rect: Rect) {
     match app.icons.get(target) {
         Some(texture) => {
-            ui.painter().image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            painter.image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         }
         None => {
             let fallback = match kind {
@@ -302,7 +302,7 @@ fn draw_icon(app: &mut LauncherApp, ui: &Ui, target: &LaunchTarget, kind: Result
                 ResultKind::File => glyph::DOCUMENT,
                 ResultKind::Folder => glyph::FOLDER,
             };
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, fallback, theme::icon(rect.height() * 0.7), app.palette.text_muted);
+            painter.text(rect.center(), Align2::CENTER_CENTER, fallback, theme::icon(rect.height() * 0.7), app.palette.text_muted);
         }
     }
 }
@@ -400,7 +400,8 @@ pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions
     ctx.data_mut(|d| d.insert_temp(selected_last_frame_id, list.selected));
     let mut pointed_at = None;
     // A thin bar at the right edge while there are rows out of view, wider under the pointer.
-    ui.spacing_mut().scroll = egui::style::ScrollStyle { dormant_handle_opacity: 0.4, ..egui::style::ScrollStyle::floating() };
+    ui.spacing_mut().scroll =
+        egui::style::ScrollStyle { dormant_handle_opacity: 0.4, bar_outer_margin: 6.0, ..egui::style::ScrollStyle::floating() };
     egui::ScrollArea::vertical()
         .id_salt((list.id, list.query))
         .max_height(list.rows_shown.max(1) as f32 * pitch - spacing)
@@ -418,7 +419,9 @@ pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions
                     pointed_at = Some(index);
                 }
                 let pinned = app.config.is_pinned(&item.target);
-                result_row(app, ui, rect, item, pinned);
+                let mut painter = ui.painter().clone();
+                painter.multiply_opacity(motion::ease_from(&ctx, list.id.with(("row", &item.target)), 0.0, 1.0, motion::QUICK));
+                result_row(app, ui, &painter, rect, item, pinned);
                 let response = match list.on_click {
                     RowAction::TogglePin => response.on_hover_text(if pinned { "Click to unpin" } else { "Click to pin" }),
                     RowAction::Launch => response,
@@ -429,9 +432,10 @@ pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions
                 response.context_menu(|ui| result_menu(ui, item, pinned, actions));
             }
             if let Some(selected) = list.selected.filter(|&index| index < list.items.len()) {
-                let offset = motion::ease(&ctx, list.id.with("highlight"), selected as f32 * pitch, motion::QUICK);
+                let target = selected as f32 * pitch;
+                let offset = motion::ease(&ctx, list.id.with("highlight"), target, motion::QUICK);
                 let rect = Rect::from_min_size(pos2(left, first_row_top + offset), vec2(width, ROW_HEIGHT));
-                ui.painter().set(highlight, selection_highlight(p, rect));
+                ui.painter().set(highlight, selection_highlight(p, rect, target - offset));
                 if selection_moved {
                     let row = Rect::from_min_size(pos2(left, first_row_top + selected as f32 * pitch), vec2(width, ROW_HEIGHT));
                     ui.scroll_to_rect(row, None);
@@ -442,10 +446,10 @@ pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions
 }
 
 /// One result: its icon, name, and path under the name, with what it is on the right.
-fn result_row(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, item: &ResultItem, pinned: bool) {
+fn result_row(app: &mut LauncherApp, ui: &Ui, painter: &egui::Painter, rect: Rect, item: &ResultItem, pinned: bool) {
     let p = app.palette;
     let icon_rect = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(ROW_ICON, ROW_ICON));
-    draw_icon(app, ui, &item.target, item.kind, icon_rect);
+    draw_icon(app, painter, &item.target, item.kind, icon_rect);
 
     let steam_game = matches!(item.target, LaunchTarget::SteamGame { .. });
     let badge = match item.kind {
@@ -460,18 +464,18 @@ fn result_row(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, item: &ResultItem,
     };
     let badge_galley = ui.painter().layout_no_wrap(badge.to_owned(), theme::text(12.0), p.text_faint);
     let badge_pos = pos2(rect.right() - 14.0 - badge_galley.size().x, rect.center().y - badge_galley.size().y / 2.0);
-    ui.painter().galley(badge_pos, badge_galley, p.text_faint);
+    painter.galley(badge_pos, badge_galley, p.text_faint);
 
     let text_left = icon_rect.right() + 14.0;
     let text_width = (badge_pos.x - 16.0 - text_left).max(40.0);
     let title = elided(ui, &item.title, theme::semibold(15.0), p.text, text_width);
     let has_subtitle = !item.subtitle.is_empty();
     let title_y = if has_subtitle { rect.top() + 7.0 } else { rect.center().y - title.size().y / 2.0 };
-    ui.painter().galley(pos2(text_left, title_y), title, p.text);
+    painter.galley(pos2(text_left, title_y), title, p.text);
     if has_subtitle {
         let path = fit_path(ui, &item.subtitle, theme::text(12.0), text_width);
         let subtitle = elided(ui, &path, theme::text(12.0), p.text_muted, text_width);
-        ui.painter().galley(pos2(text_left, rect.top() + 28.0), subtitle, p.text_muted);
+        painter.galley(pos2(text_left, rect.top() + 28.0), subtitle, p.text_muted);
     }
 }
 
@@ -487,12 +491,11 @@ pub fn fit_path(ui: &Ui, path: &str, font: FontId, width: f32) -> String {
     (1..parts.len() - 1).rev().map(shortened).find(|candidate| fits(candidate)).unwrap_or_else(|| shortened(1))
 }
 
-/// The selected row's fill, with the accent bar at its left.
-fn selection_highlight(p: theme::Palette, rect: Rect) -> egui::Shape {
-    let bar = Rect::from_center_size(pos2(rect.left() + 3.0, rect.center().y), vec2(3.0, 18.0));
+/// The selected row's fill, with the accent bar at its left; `lag` as for `accent_bar`.
+fn selection_highlight(p: theme::Palette, rect: Rect, lag: f32) -> egui::Shape {
     egui::Shape::Vec(vec![
         egui::Shape::rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.selection),
-        egui::Shape::rect_filled(bar, CornerRadius::same(2), p.accent),
+        widgets::accent_bar(p, rect, 3.0, 18.0, lag),
     ])
 }
 
@@ -506,14 +509,20 @@ fn status_line(app: &LauncherApp, ui: &mut Ui) {
         _ if app.results.is_empty() => (None, "No matches".to_string(), p.text_muted),
         _ => return,
     };
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        if let Some(icon) = icon {
-            ui.label(egui::RichText::new(icon).font(theme::icon(12.0)).color(color));
-        }
-        ui.label(egui::RichText::new(text).font(theme::text(12.0)).color(color));
-    });
+    let alone = app.results.is_empty();
+    let appear = motion::ease_from(ui.ctx(), Id::unique("status line").with(&text), 0.0, 1.0, motion::NORMAL);
+    let mut job = LayoutJob::default();
+    if let Some(icon) = icon {
+        job.append(icon, 0.0, egui::TextFormat::simple(theme::icon(12.0), color));
+    }
+    job.append(&text, if icon.is_some() { 6.0 } else { 0.0 }, egui::TextFormat::simple(theme::text(13.0), color));
+    let galley = ui.painter().layout_job(job);
+    let height = if alone { 36.0 } else { galley.size().y + 10.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let at = if alone { rect.center() - galley.size() / 2.0 } else { pos2(rect.left() + 8.0, rect.bottom() - galley.size().y) };
+    let mut painter = ui.painter().clone();
+    painter.multiply_opacity(appear);
+    painter.galley(at, galley, color);
 }
 
 fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -549,8 +558,12 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 if dragged_over {
                     ui.painter().rect_stroke(rect, CornerRadius::same(INNER_RADIUS), Stroke::new(1.0, p.accent), StrokeKind::Inside);
                 }
-                let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 32.0), vec2(TILE_ICON, TILE_ICON));
-                draw_icon(app, ui, &pin.target, ResultKind::App, icon_rect);
+                let ctx = ui.ctx();
+                let hover = motion::hover(ctx, &response);
+                let pressed = motion::switch(ctx, response.id.with("pressed"), response.is_pointer_button_down_on(), motion::QUICK);
+                let icon_size = TILE_ICON * (1.0 - 0.08 * pressed);
+                let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 32.0 - 2.0 * hover), vec2(icon_size, icon_size));
+                draw_icon(app, ui.painter(), &pin.target, ResultKind::App, icon_rect);
                 let name = elided(ui, &pin.name, theme::text(12.0), p.text, TILE_SIZE.x - 10.0);
                 ui.painter().galley(pos2(rect.center().x - name.size().x / 2.0, rect.bottom() - 26.0), name, p.text);
 
@@ -695,12 +708,11 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
             let shape = app.moving_glass_shape(rect, next_frame, SHAPE_RADIUS, outline);
             ui.painter().add(shape);
         }
+        AnswerFrame::InPanel if selected => {
+            ui.painter().add(selection_highlight(p, rect, 0.0));
+        }
         AnswerFrame::InPanel => {
-            ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), if selected { p.selection } else { p.surface });
-            if selected {
-                let bar = Rect::from_center_size(pos2(rect.left() + 3.0, rect.center().y), vec2(3.0, 18.0));
-                ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent);
-            }
+            ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.surface);
         }
     }
 
@@ -714,8 +726,7 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
     if has_text {
         let copy_rect = Rect::from_center_size(pos2(inner.right() - 7.0, inner.top() + 7.0), vec2(24.0, 24.0));
         let copy = ui.interact(copy_rect, Id::unique("answer-copy"), Sense::click()).on_hover_text("Copy");
-        let colour = if copy.hovered() { p.text } else { p.text_faint };
-        ui.painter().text(copy_rect.center(), Align2::CENTER_CENTER, glyph::COPY, theme::icon(12.0), colour);
+        widgets::icon_button_at(ui, p, copy_rect, &copy, glyph::COPY);
         if copy.clicked() {
             actions.push(Action::CopyAnswer);
         }
@@ -737,7 +748,13 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
     let settled_body_height = answer.settled_height - 2.0 * answer.frame.padding().y - ANSWER_LABEL_HEIGHT;
     let (text, colour) = (answer.text, answer.colour);
     if text.size().y <= settled_body_height + 0.5 {
-        ui.painter().galley(body_rect.min, text, colour);
+        let mut painter = ui.painter().clone();
+        if matches!(card.state, AnswerState::Waiting) {
+            let time = ui.input(|i| i.time) as f32;
+            painter.multiply_opacity(0.55 + 0.45 * (time * 3.0).cos().abs());
+            ui.ctx().request_repaint();
+        }
+        painter.galley(body_rect.min, text, colour);
     } else {
         let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)));
         egui::ScrollArea::vertical().id_salt("answer-scroll").max_height(body_rect.height()).show(&mut body_ui, |ui| {

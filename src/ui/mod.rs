@@ -6,6 +6,7 @@ pub mod motion;
 mod search_view;
 mod settings_view;
 pub mod theme;
+mod widgets;
 
 use crate::{
     answers::{self, AnswerEnd, Answers, Speaker, Turn, Update as AnswerUpdate},
