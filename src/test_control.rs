@@ -110,6 +110,18 @@ fn parse(line: &str) -> Result<Command, String> {
                 _ => Err(format!("{word} needs X Y in points")),
             }
         }
+        "press" | "release" => {
+            let pressed = word == "press";
+            let mut numbers = rest.split_whitespace().map(str::parse::<f32>);
+            match (numbers.next(), numbers.next()) {
+                (Some(Ok(x)), Some(Ok(y))) => {
+                    let pos = pos2(x, y);
+                    let button = egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                    Ok(Command::Input(vec![egui::Event::PointerMoved(pos), button]))
+                }
+                _ => Err(format!("{word} needs X Y in points")),
+            }
+        }
         "move" => {
             let mut numbers = rest.split_whitespace().map(str::parse::<f32>);
             match (numbers.next(), numbers.next()) {

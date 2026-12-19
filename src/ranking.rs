@@ -138,6 +138,24 @@ pub fn everything_opened_bonus(opened_count: u32) -> i32 {
     ((1.0 + opened_count as f32).ln() * 40.0) as i32
 }
 
+/// Score for a file or folder whose name does not match but whose path holds every word
+/// of the query: below every name match.
+pub const PATH_MATCH_SCORE: i32 = 150;
+/// Score for each item in a folder typed as a path ending in a backslash ("D:\Projects\").
+const IN_TYPED_FOLDER_SCORE: i32 = 700;
+
+/// Score for an item from a query typed as a path ("D:\Projects\la", "launcher\src\"): its
+/// folder must end with what comes before the last backslash, and its name is scored
+/// against what follows. Otherwise, `PATH_MATCH_SCORE` when the path holds the query.
+pub fn typed_path_score(full_path: &str, query: &str) -> Option<i32> {
+    let (typed_folder, typed_name) = query.trim().rsplit_once('\\')?;
+    let (folder, name) = full_path.rsplit_once('\\')?;
+    if !folder.to_lowercase().ends_with(&typed_folder.to_lowercase()) {
+        return contains_every_word(full_path, query).then_some(PATH_MATCH_SCORE);
+    }
+    if typed_name.trim().is_empty() { Some(IN_TYPED_FOLDER_SCORE) } else { file_name_score(name, typed_name) }
+}
+
 /// Score for a file: the better of its full name and its name without extension.
 pub fn file_name_score(file_name: &str, query: &str) -> Option<i32> {
     let stem = file_name.rsplit_once('.').map(|(stem, _)| stem).filter(|s| !s.is_empty());
@@ -149,6 +167,17 @@ pub fn file_name_score(file_name: &str, query: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_path_scores_the_name_after_its_folder() {
+        let launcher = "D:\\Projects\\launcher";
+        assert!(typed_path_score(launcher, "D:\\Projects\\la").unwrap() > PATH_MATCH_SCORE);
+        assert_eq!(typed_path_score(launcher, "d:\\projects\\"), Some(IN_TYPED_FOLDER_SCORE));
+        assert_eq!(typed_path_score("D:\\Projects", "D:\\"), Some(IN_TYPED_FOLDER_SCORE));
+        // Deeper inside the typed folder: only the path holds the query.
+        assert_eq!(typed_path_score("D:\\Projects\\launcher\\src\\main.rs", "projects\\launcher"), Some(PATH_MATCH_SCORE));
+        assert_eq!(typed_path_score("D:\\Other\\launcher", "projects\\la"), None);
+    }
 
     #[test]
     fn contained_words_match_anywhere_in_the_name() {

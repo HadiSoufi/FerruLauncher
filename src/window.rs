@@ -4,7 +4,7 @@
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -29,7 +29,8 @@ use windows::{
         UI::{
             Controls::MARGINS,
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
+                GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus,
+                VK_MENU,
             },
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
@@ -39,7 +40,7 @@ use windows::{
                 SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_NCCALCSIZE, WM_STYLECHANGING, WS_EX_APPWINDOW,
                 WS_CAPTION, WS_POPUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
                 HTCLIENT, HTNOWHERE, HTTRANSPARENT, WM_NCACTIVATE, WM_NCHITTEST, WM_NCMOUSEMOVE, WM_NCPAINT,
-                WM_SETICON, WM_SETTEXT,
+                WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SETICON, WM_SETTEXT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
             },
         },
     },
@@ -237,6 +238,29 @@ static FRAME_MESSAGES_SEEN: AtomicU32 = AtomicU32::new(0);
 static FRAME_MESSAGES_REPORTED: AtomicU32 = AtomicU32::new(0);
 /// What Windows' own hit test last answered when it was not the content area.
 static LAST_HIT_OUTSIDE_CLIENT: AtomicIsize = AtomicIsize::new(0);
+/// Set when a key reached the window while it was in front without keyboard focus.
+static KEY_WITHOUT_FOCUS: AtomicBool = AtomicBool::new(false);
+/// A key message's lparam bit for Alt held down (its "context code").
+const ALT_HELD: isize = 1 << 29;
+
+/// Whether a key has reached the window while it was in front without keyboard focus,
+/// since the last call.
+pub fn take_key_without_focus() -> bool {
+    KEY_WITHOUT_FOCUS.swap(false, Ordering::Relaxed)
+}
+
+/// Gives the window keyboard focus if it lacks it; returns whether it had to. A window in
+/// front without focus gets every key as a system key, and DefWindowProc answers a system
+/// character typed without Alt with a beep.
+pub fn take_keyboard_focus(hwnd: HWND) -> bool {
+    unsafe {
+        if GetFocus() == hwnd {
+            return false;
+        }
+        let _ = SetFocus(Some(hwnd));
+        true
+    }
+}
 
 fn note_frame_message(message: FrameMessage) {
     FRAME_MESSAGES_SEEN.fetch_or(message.bit(), Ordering::Relaxed);
@@ -336,6 +360,20 @@ unsafe extern "system" fn frameless_filter(
             LAST_HIT_OUTSIDE_CLIENT.store(answer.0, Ordering::Relaxed);
             note_frame_message(FrameMessage::HitTestOutsideClient);
             return LRESULT(HTCLIENT as isize);
+        }
+        // A system key without Alt held is F10, or any key while the window is in front
+        // without keyboard focus. It goes on as a plain key, so DefWindowProc does not beep
+        // for its character, and the window takes focus.
+        WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR if lparam.0 & ALT_HELD == 0 => {
+            if take_keyboard_focus(hwnd) {
+                KEY_WITHOUT_FOCUS.store(true, Ordering::Relaxed);
+            }
+            let plain = match message {
+                WM_SYSKEYDOWN => WM_KEYDOWN,
+                WM_SYSKEYUP => WM_KEYUP,
+                _ => WM_CHAR,
+            };
+            return unsafe { DefSubclassProc(hwnd, plain, wparam, lparam) };
         }
         WM_NCMOUSEMOVE => note_frame_message(FrameMessage::PointerOverFrame),
         WM_SETTEXT => note_frame_message(FrameMessage::TitleSet),
@@ -553,6 +591,8 @@ pub fn take_focus(hwnd: HWND, allow_alt: bool) -> FocusResult {
             && AttachThreadInput(our_thread, foreground_thread, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        // While attached, so that the focus is still this window's once they separate.
+        let _ = SetFocus(Some(hwnd));
         if attached {
             let _ = AttachThreadInput(our_thread, foreground_thread, false);
         }

@@ -11,7 +11,8 @@ Usage:
 
 Steps (one quoted argument each):
   any control command   show | hide | query TEXT | type TEXT | key CHORD |
-                        click X Y | right-click X Y | move X Y | scroll X Y DOWN | state | click-target X Y |
+                        click X Y | right-click X Y | press X Y | release X Y | move X Y |
+                        scroll X Y DOWN | state | click-target X Y |
                         record-shortcut SHORTCUT|cancel
                         (see src/test_control.rs)
   capture NAME          save the window's screen area (plus a margin) as OUT/NAME.png

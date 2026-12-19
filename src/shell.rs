@@ -4,7 +4,7 @@
 use crate::config::LaunchTarget;
 use windows::{
     Win32::{
-        Foundation::SIZE,
+        Foundation::{PROPERTYKEY, SIZE},
         Graphics::Gdi::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
             DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
@@ -18,7 +18,8 @@ use windows::{
         },
         UI::{
             Shell::{
-                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem,
+                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
+                PropertiesSystem::PSGetPropertyKeyFromName,
                 IShellItemImageFactory, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SHCreateItemFromParsingName,
                 SHELLEXECUTEINFOW, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY,
                 SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
@@ -27,7 +28,7 @@ use windows::{
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{HSTRING, PCWSTR},
+    core::{HSTRING, Interface, PCWSTR},
 };
 
 /// One entry of the Applications folder.
@@ -35,6 +36,9 @@ use windows::{
 pub struct InstalledApp {
     pub name: String,
     pub target: LaunchTarget,
+    /// Where it is installed: the program a shortcut starts, a Store app's package folder,
+    /// or a Steam game's folder.
+    pub location: Option<String>,
 }
 
 /// File types listed in Start's folders that are documents, not apps.
@@ -55,6 +59,21 @@ fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
     }
 }
 
+/// The property named `name` (such as "System.Link.TargetParsingPath").
+fn property_key(name: &str) -> Option<PROPERTYKEY> {
+    let mut key = PROPERTYKEY::default();
+    unsafe { PSGetPropertyKeyFromName(&HSTRING::from(name), &mut key) }.ok().map(|()| key)
+}
+
+fn string_property(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
+    unsafe {
+        let pwstr = item.GetString(key).ok()?;
+        let text = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        text.filter(|t| !t.is_empty())
+    }
+}
+
 fn is_listed_as_app(name: &str, parsing_name: &str) -> bool {
     let parsing_lower = parsing_name.to_lowercase();
     let name_lower = name.to_lowercase();
@@ -66,6 +85,10 @@ fn is_listed_as_app(name: &str, parsing_name: &str) -> bool {
 /// Call from a thread that has COM initialised.
 pub fn list_installed_apps() -> Vec<InstalledApp> {
     let mut apps = Vec::new();
+    // A desktop app's entry is a shortcut, which names the program it starts; a Store
+    // app's entry names its package folder.
+    let location_keys: Vec<PROPERTYKEY> =
+        ["System.Link.TargetParsingPath", "System.AppUserModel.PackageInstallPath"].into_iter().filter_map(property_key).collect();
     unsafe {
         let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else {
             return apps;
@@ -88,7 +111,11 @@ pub fn list_installed_apps() -> Vec<InstalledApp> {
                     continue;
                 };
                 if is_listed_as_app(&name, &parsing_name) {
-                    apps.push(InstalledApp { name, target: LaunchTarget::App { parsing_name } });
+                    let location = item
+                        .cast::<IShellItem2>()
+                        .ok()
+                        .and_then(|item| location_keys.iter().find_map(|key| string_property(&item, key)));
+                    apps.push(InstalledApp { name, target: LaunchTarget::App { parsing_name }, location });
                 }
             }
         }
@@ -221,3 +248,4 @@ pub fn set_start_with_windows(enabled: bool) {
         let _ = RegCloseKey(key);
     }
 }
+

@@ -1,7 +1,7 @@
 # Installs the release build for everyday use:
 #   - copies launcher.exe and Everything3_x64.dll to %LOCALAPPDATA%\Programs\Launcher
 #   - adds it to the current user's startup programs (HKCU Run, value "Launcher"),
-#     written the way the launcher's own "Start with Windows" setting writes it
+#     written the way the launcher's own "Launch on startup" setting writes it
 #   - sets start_with_windows = true in %APPDATA%\Launcher\config.toml so the
 #     setting shows as on
 #   - starts it (unless -NoStart)

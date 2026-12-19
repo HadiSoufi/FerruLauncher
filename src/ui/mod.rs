@@ -11,7 +11,7 @@ use crate::{
     answers::{self, AnswerEnd, Answers, Speaker, Turn, Update as AnswerUpdate},
     api_key,
     config::{AnswerPosition, Backdrop, Config, LaunchHistory, LaunchTarget},
-    everything::{EverythingSearch, FileHit, SearchOutcome, SearchRequest},
+    file_search::{FileHit, FileSearch, FileSource, SearchOutcome, SearchRequest},
     glass::{Glass, GlassShape, Tint},
     hotkey,
     icons::IconCache,
@@ -40,7 +40,8 @@ const MIN_FILE_QUERY_CHARS: usize = 2;
 /// File results with the same name, beyond this many, are left out.
 const MAX_FILES_WITH_SAME_NAME: usize = 2;
 /// Results listed under the Pinned settings page's search box.
-const PIN_SEARCH_RESULTS: usize = 6;
+/// Rows the Pinned settings page's search shows at once, at most.
+pub const PIN_SEARCH_ROWS_SHOWN: usize = 5;
 /// After showing, keep trying to take focus for this long.
 pub const FOCUS_ATTEMPT_WINDOW: Duration = Duration::from_millis(600);
 /// Time between attempts to take focus.
@@ -264,7 +265,11 @@ pub struct LauncherApp {
     apps_loaded_at: Option<Instant>,
     apps_incoming: Option<Receiver<Vec<InstalledApp>>>,
 
-    everything: EverythingSearch,
+    file_search: FileSearch,
+    /// Which search found the files on screen.
+    files_from: Option<FileSource>,
+    /// Why the last file search did not use Everything though it is turned on.
+    pub everything_problem: Option<String>,
     /// Hits for the newest query Everything has answered.
     file_hits: Vec<FileHit>,
     pub file_status: FileSearchStatus,
@@ -334,6 +339,10 @@ pub struct LauncherApp {
     pub pin_search: String,
     /// The `pin_search` that `pin_search_results` are for.
     pin_search_done_for: String,
+    /// The highlighted row of the Pinned page's search.
+    pub pin_search_selected: usize,
+    /// The pin being dragged on the Pinned settings page.
+    pub dragged_pin: Option<LaunchTarget>,
     pub pin_search_results: Vec<ResultItem>,
     pin_file_hits: Vec<FileHit>,
     /// The Everything search for `pin_search`, and whether its answer is still to come.
@@ -407,7 +416,9 @@ impl LauncherApp {
             apps: Vec::new(),
             apps_loaded_at: None,
             apps_incoming: None,
-            everything: EverythingSearch::spawn(wake.clone()),
+            file_search: FileSearch::spawn(wake.clone()),
+            files_from: None,
+            everything_problem: None,
             answers: Answers::spawn(test_mode.is_some(), wake.clone()),
             answer: None,
             chat: None,
@@ -421,6 +432,8 @@ impl LauncherApp {
             recording_shortcut: false,
             pin_search: String::new(),
             pin_search_done_for: String::new(),
+            pin_search_selected: 0,
+            dragged_pin: None,
             pin_search_results: Vec::new(),
             pin_file_hits: Vec::new(),
             pin_file_search_id: 0,
@@ -475,10 +488,11 @@ impl LauncherApp {
         }
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
+        let steam_enabled = self.config.search.steam_enabled;
         std::thread::spawn(move || {
             shell::init_com_for_this_thread();
             let mut apps = shell::list_installed_apps();
-            let games = crate::steam::list_installed_games();
+            let games = if steam_enabled { crate::steam::list_installed_games() } else { Vec::new() };
             // A Start menu entry with a game's name starts it without Steam; the Steam entry wins.
             apps.retain(|app| !games.iter().any(|game| game.name.eq_ignore_ascii_case(&app.name)));
             apps.extend(games);
@@ -496,6 +510,7 @@ impl LauncherApp {
         self.query = self.first_query.take().unwrap_or_default();
         self.results_query = String::from("\u{0}"); // forces a recompute
         self.pin_search.clear();
+        self.dragged_pin = None;
         self.selected = 0;
         self.active_shape = ActiveShape::SearchBox;
         self.view = View::Search;
@@ -517,7 +532,7 @@ impl LauncherApp {
             // What the shapes can cover: the room above the search box only when the card
             // goes there.
             let room = search_view::ANSWER_SPACE;
-            let tallest = search_view::tallest_height(self.config.search.max_results);
+            let tallest = search_view::tallest_height(self.config.search.rows_shown);
             let (from_top, height) = if self.answers_above_search() { (0.0, room + tallest) } else { (room, tallest + self.answer_room()) };
             let pixels = |points: f32| (points * ctx.pixels_per_point()).ceil() as i32;
             self.brightness_behind = window::brightness_behind(hwnd, pixels(from_top), pixels(height));
@@ -695,13 +710,17 @@ impl LauncherApp {
                 self.apps_loaded_at = Some(Instant::now());
                 self.apps_incoming = None;
                 self.results_query = String::from("\u{0}");
+                self.pin_search_done_for = String::from("\u{0}");
             }
         }
         let mut file_results_changed = false;
         let mut pin_file_results_changed = false;
-        for outcome in self.everything.outcomes.try_iter() {
+        for outcome in self.file_search.outcomes.try_iter() {
+            if let SearchOutcome::Hits { everything_problem, .. } = &outcome {
+                self.everything_problem = everything_problem.clone();
+            }
             match outcome {
-                SearchOutcome::Hits { query_id, hits } if query_id == self.pin_file_search_id => {
+                SearchOutcome::Hits { query_id, hits, .. } if query_id == self.pin_file_search_id => {
                     self.pin_file_hits = hits;
                     self.pin_file_search_pending = false;
                     pin_file_results_changed = true;
@@ -711,13 +730,15 @@ impl LauncherApp {
                     self.pin_file_search_pending = false;
                     pin_file_results_changed = true;
                 }
-                SearchOutcome::Hits { query_id, hits } if query_id == self.query_id => {
+                SearchOutcome::Hits { query_id, hits, source, .. } if query_id == self.query_id => {
                     self.file_hits = hits;
+                    self.files_from = Some(source);
                     self.file_status = FileSearchStatus::Done;
                     file_results_changed = true;
                 }
                 SearchOutcome::Unavailable { query_id, reason } if query_id == self.query_id => {
                     self.file_hits.clear();
+                    self.files_from = None;
                     self.file_status = FileSearchStatus::Unavailable(reason);
                     file_results_changed = true;
                 }
@@ -829,11 +850,12 @@ impl LauncherApp {
         self.query_id = self.new_search_id();
         match request {
             Some(request) => {
-                self.everything.search(SearchRequest { query_id: self.query_id, ..request });
+                self.file_search.search(SearchRequest { query_id: self.query_id, ..request });
                 self.file_status = FileSearchStatus::Searching;
             }
             None => {
                 self.file_hits.clear();
+                self.files_from = None;
                 self.file_status = FileSearchStatus::Off;
             }
         }
@@ -847,15 +869,14 @@ impl LauncherApp {
         self.last_search_id
     }
 
-    /// The Everything search for `query`, without its id; None when files are not
-    /// searched for it.
+    /// The file search for `query`, without its id; None when it is too short for one.
     fn file_search_request(&self, query: &str) -> Option<SearchRequest> {
         let search = &self.config.search;
-        (search.everything_enabled && query.chars().count() >= MIN_FILE_QUERY_CHARS).then(|| SearchRequest {
+        (query.chars().count() >= MIN_FILE_QUERY_CHARS).then(|| SearchRequest {
             query_id: 0,
             text: query.to_string(),
             excluded_paths: search.excluded_paths.clone(),
-            instance: search.everything_instance.clone(),
+            everything_instance: search.everything_enabled.then(|| search.everything_instance.clone()),
         })
     }
 
@@ -864,13 +885,14 @@ impl LauncherApp {
         if self.pin_search == self.pin_search_done_for {
             return;
         }
+        self.pin_search_selected = 0;
         self.pin_search_done_for = self.pin_search.clone();
         let query = self.pin_search.trim().to_string();
         let request = self.file_search_request(&query);
         self.pin_file_search_id = self.new_search_id();
         self.pin_file_search_pending = request.is_some();
         match request {
-            Some(request) => self.everything.search(SearchRequest { query_id: self.pin_file_search_id, ..request }),
+            Some(request) => self.file_search.search(SearchRequest { query_id: self.pin_file_search_id, ..request }),
             None => self.pin_file_hits.clear(),
         }
         self.rebuild_pin_search_results();
@@ -878,25 +900,30 @@ impl LauncherApp {
 
     fn rebuild_pin_search_results(&mut self) {
         let query = self.pin_search.trim().to_string();
-        let mut results = self.ranked_results(&query, &self.pin_file_hits);
-        results.truncate(PIN_SEARCH_RESULTS);
-        self.pin_search_results = results;
+        self.pin_search_results = self.search_results(&query, &self.pin_file_hits);
+        self.pin_search_selected = self.pin_search_selected.min(self.pin_search_results.len().saturating_sub(1));
     }
 
     fn rebuild_results(&mut self) {
         let query = self.query.trim().to_string();
-        self.results = self.ranked_results(&query, &self.file_hits);
-        if query.is_empty() {
-            return;
-        }
-        let pins_first = self.pins_containing(&query);
-        self.results.retain(|r| !pins_first.iter().any(|pin| pin.target == r.target));
-        self.results.splice(0..0, pins_first);
-        self.results.truncate(self.config.search.max_results.max(1));
+        self.results = self.search_results(&query, &self.file_hits);
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
     }
 
-    /// Apps and files matching `query`, best first, with at most a few files of each name.
+    /// What the search shows for `query`: matching pins first, then the rest, ranked.
+    fn search_results(&self, query: &str, file_hits: &[FileHit]) -> Vec<ResultItem> {
+        let mut results = self.ranked_results(query, file_hits);
+        if query.is_empty() {
+            return results;
+        }
+        let pins_first = self.pins_containing(query, &results);
+        results.retain(|r| !pins_first.iter().any(|pin| pin.target == r.target));
+        results.splice(0..0, pins_first);
+        results
+    }
+
+    /// Apps and files matching `query`, best first; past the first few files of one name,
+    /// its copies come last.
     fn ranked_results(&self, query: &str, file_hits: &[FileHit]) -> Vec<ResultItem> {
         let mut results = Vec::new();
         if query.is_empty() {
@@ -908,7 +935,7 @@ impl LauncherApp {
             if let Some(score) = ranking::name_match_score(&app.name, query) {
                 results.push(ResultItem {
                     title: app.name.clone(),
-                    subtitle: "App".into(),
+                    subtitle: app.location.clone().unwrap_or_default(),
                     kind: ResultKind::App,
                     score: score + ranking::history_bonus(self.history.get(&app.target)),
                     target: app.target.clone(),
@@ -930,8 +957,14 @@ impl LauncherApp {
             if app_paths.contains(&hit.full_path.to_lowercase()) || steam_shortcut_names.contains(&hit.name.to_lowercase()) {
                 continue;
             }
-            // Search syntax and path queries match in ways the name scorer cannot see.
-            let name_score = match ranking::file_name_score(&hit.name, query) {
+            let score = if query.contains('\\') {
+                ranking::typed_path_score(&hit.full_path, query)
+            } else {
+                ranking::file_name_score(&hit.name, query)
+                    .or_else(|| ranking::contains_every_word(&hit.full_path, query).then_some(ranking::PATH_MATCH_SCORE))
+            };
+            // Other search syntax matches in ways the scorers cannot see.
+            let name_score = match score {
                 Some(s) => s,
                 None if uses_search_syntax => 400,
                 None => continue,
@@ -951,38 +984,41 @@ impl LauncherApp {
             });
         }
         results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.len().cmp(&b.title.len())));
-        // Copies of one file name in many folders would fill the list; keep the best few.
-        let mut copies_shown: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        results.retain(|r| {
+        // Copies of one file name in many folders would fill the top of the list: the best
+        // few stay in place, and the rest go after everything else.
+        let mut copies_seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let (mut in_place, later_copies): (Vec<ResultItem>, Vec<ResultItem>) = results.into_iter().partition(|r| {
             if r.kind == ResultKind::App {
                 return true;
             }
-            let shown = copies_shown.entry(r.title.to_lowercase()).or_default();
-            *shown += 1;
-            *shown <= MAX_FILES_WITH_SAME_NAME
+            let seen = copies_seen.entry(r.title.to_lowercase()).or_default();
+            *seen += 1;
+            *seen <= MAX_FILES_WITH_SAME_NAME
         });
-        results
+        in_place.extend(later_copies);
+        in_place
     }
 
     /// Pins whose name contains every word of the query, as results to show above all
     /// others: the best name match first, then in pin order. A pinned file is listed even
     /// when Everything did not return it (it is not asked for one-letter queries).
-    fn pins_containing(&self, query: &str) -> Vec<ResultItem> {
+    fn pins_containing(&self, query: &str, ranked: &[ResultItem]) -> Vec<ResultItem> {
         let mut found: Vec<(i32, ResultItem)> = self
             .config
             .pinned
             .iter()
             .filter(|pin| ranking::contains_every_word(&pin.name, query))
-            .map(|pin| (ranking::name_match_score(&pin.name, query).unwrap_or(0), self.pin_as_result(pin)))
+            .map(|pin| (ranking::name_match_score(&pin.name, query).unwrap_or(0), self.pin_as_result(pin, ranked)))
             .collect();
         // Stable, so equal scores keep the pins' order.
         found.sort_by(|a, b| b.0.cmp(&a.0));
         found.into_iter().map(|(_, item)| item).collect()
     }
 
-    /// The pin as the search would show it: the same row when the search found it.
-    fn pin_as_result(&self, pin: &crate::config::PinnedItem) -> ResultItem {
-        if let Some(found) = self.results.iter().find(|r| r.target == pin.target) {
+    /// The pin as the search would show it: the same row when the search found it (it is
+    /// among `found`).
+    fn pin_as_result(&self, pin: &crate::config::PinnedItem, found: &[ResultItem]) -> ResultItem {
+        if let Some(found) = found.iter().find(|r| r.target == pin.target) {
             return found.clone();
         }
         let (kind, subtitle) = match &pin.target {
@@ -990,7 +1026,10 @@ impl LauncherApp {
                 let kind = if std::path::Path::new(path).is_dir() { ResultKind::Folder } else { ResultKind::File };
                 (kind, path.rsplit_once('\\').map_or("", |(folder, _)| folder).to_string())
             }
-            _ => (ResultKind::App, "App".to_string()),
+            _ => {
+                let location = self.apps.iter().find(|app| app.target == pin.target).and_then(|app| app.location.clone());
+                (ResultKind::App, location.unwrap_or_default())
+            }
         };
         ResultItem { title: pin.name.clone(), subtitle, kind, target: pin.target.clone(), score: 0 }
     }
@@ -999,8 +1038,10 @@ impl LauncherApp {
         let launched = if as_admin { shell::launch_as_admin(&target) } else { shell::launch(&target) };
         if launched {
             self.history.record_launch(&target);
-            if let LaunchTarget::Path { path } = &target {
-                self.everything.record_opened(path, &self.config.search.everything_instance);
+            if let LaunchTarget::Path { path } = &target
+                && self.config.search.everything_enabled
+            {
+                self.file_search.record_opened(path, &self.config.search.everything_instance);
             }
             self.hide(ctx, "launched a result");
         }
@@ -1173,8 +1214,12 @@ impl LauncherApp {
         }
         if config.search != previous.search {
             self.results_query = String::from("\u{0}");
+            self.pin_search_done_for = String::from("\u{0}");
         }
-        config.save();
+        if config.search.steam_enabled != previous.search.steam_enabled {
+            self.reload_apps(ctx);
+        }
+        self.config.save();
     }
 
     /// Sizes the window to its content's height and the configured width. It grows at
@@ -1229,11 +1274,13 @@ impl LauncherApp {
         let elapsed_ms = self.shown_at.elapsed().as_millis();
         if result != window::FocusResult::Refused {
             self.done_asking_for_focus = true;
-            if result != window::FocusResult::AlreadyInFront || self.focus_attempts > 1 {
+            let focus_was_missing = window::take_keyboard_focus(hwnd);
+            if result != window::FocusResult::AlreadyInFront || self.focus_attempts > 1 || focus_was_missing {
                 event_log::write(format_args!(
-                    "window {} on attempt {}, {elapsed_ms} ms after showing",
+                    "window {} on attempt {}, {elapsed_ms} ms after showing{}",
                     result.label(),
-                    self.focus_attempts
+                    self.focus_attempts,
+                    if focus_was_missing { ", without keyboard focus until given it" } else { "" }
                 ));
             }
         } else if self.shown_at.elapsed() >= FOCUS_ATTEMPT_WINDOW {
@@ -1409,6 +1456,20 @@ impl LauncherApp {
             FileSearchStatus::Done => "done".to_string(),
             FileSearchStatus::Unavailable(reason) => format!("unavailable({reason})"),
         };
+        let files_from = match self.files_from {
+            Some(FileSource::Everything) => "everything",
+            Some(FileSource::WindowsSearch) => "windows-search",
+            None => "none",
+        };
+        // The first rows, each as "name | line under it".
+        let rows_of = |items: &[ResultItem]| -> Vec<String> {
+            items.iter().take(12).map(|r| format!("{} | {}", r.title, r.subtitle)).collect()
+        };
+        let dragged_pin = self
+            .dragged_pin
+            .as_ref()
+            .and_then(|target| self.config.pinned.iter().find(|p| &p.target == target))
+            .map_or("none", |p| p.name.as_str());
         let behind = match self.brightness_behind {
             Some(b) => format!("{:.0}..{:.0}", b.darkest, b.brightest),
             None => "unknown".into(),
@@ -1434,8 +1495,10 @@ impl LauncherApp {
             }
         };
         format!(
-            "visible={} view={view} query={:?} results={} pinned={} selected={} active_shape={} file_search={file_search} answer={answer} chat={chat} \
-             waiting_for={:?} launch_with={} recording_shortcut={} shortcut_problem={:?} pin_search={:?} pin_search_results={:?} pinned_names={:?} \
+            "visible={} view={view} query={:?} results={} pinned={} selected={} active_shape={} file_search={file_search} \
+             files_from={files_from} everything_problem={:?} result_rows={:?} answer={answer} chat={chat} \
+             waiting_for={:?} launch_with={} recording_shortcut={} shortcut_problem={:?} pin_search={:?} pin_search_results={} \
+             pin_search_rows={:?} pin_search_selected={} pinned_names={:?} dragged_pin={dragged_pin} \
              theme={} brightness_behind={behind} tint_opacity={:.2} \
              window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
             if self.visible { "yes" } else { "no" },
@@ -1444,12 +1507,16 @@ impl LauncherApp {
             self.config.pinned.len(),
             if self.active_shape == ActiveShape::AnswerCard { "answer-card".to_string() } else { self.selected.to_string() },
             self.active_shape.name(),
+            self.everything_problem.as_deref().unwrap_or("none"),
+            rows_of(&self.results),
             self.waiting_for,
             self.config.hotkeys.launch_with,
             if self.recording_shortcut { "yes" } else { "no" },
             self.recorded_shortcut_problem.unwrap_or("none"),
             self.pin_search,
-            self.pin_search_results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            self.pin_search_results.len(),
+            rows_of(&self.pin_search_results),
+            self.pin_search_selected,
             self.config.pinned.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             if self.palette.dark { "dark" } else { "light" },
             f32::from(self.palette.tint.a()) / 255.0,
@@ -1480,6 +1547,11 @@ impl eframe::App for LauncherApp {
         self.hide_when_dismissed(ctx);
         if let Some(messages) = window::take_frame_messages() {
             event_log::write(format_args!("window got: {messages}"));
+        }
+        if window::take_key_without_focus() {
+            event_log::write(format_args!(
+                "a key arrived while the window was in front without keyboard focus; passed on as a plain key, focus given"
+            ));
         }
         self.receive_background_work(ctx);
         self.receive_recorded_shortcut(ctx);

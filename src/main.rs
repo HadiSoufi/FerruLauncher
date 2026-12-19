@@ -6,6 +6,7 @@ mod config;
 mod dismiss;
 mod event_log;
 mod everything;
+mod file_search;
 mod glass;
 mod hotkey;
 mod icons;
@@ -17,6 +18,7 @@ mod steam;
 mod test_control;
 mod ui;
 mod window;
+mod windows_search;
 
 use eframe::egui;
 use windows::{

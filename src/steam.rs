@@ -89,7 +89,8 @@ fn read_manifest(path: &Path) -> Option<InstalledApp> {
     if state_flags & FULLY_INSTALLED == 0 || NOT_LAUNCHABLE.iter().any(|(id, _)| *id == app_id) {
         return None;
     }
-    Some(InstalledApp { name, target: LaunchTarget::SteamGame { app_id } })
+    let location = state.text("installdir").and_then(|folder| Some(path.parent()?.join("common").join(folder)));
+    Some(InstalledApp { name, target: LaunchTarget::SteamGame { app_id }, location: location.map(|l| l.display().to_string()) })
 }
 
 /// The game's small icon, which Steam caches as `appcache\librarycache\<app id>\<sha1>.jpg`

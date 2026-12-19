@@ -111,10 +111,15 @@ impl Default for Hotkeys {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Search {
+    /// Files come from Everything when on (and running), and from Windows Search otherwise.
     pub everything_enabled: bool,
     /// Everything instance to connect to; empty for the unnamed instance.
     pub everything_instance: String,
-    pub max_results: usize,
+    /// Installed Steam games are listed with the apps.
+    pub steam_enabled: bool,
+    /// Results shown at once; the list scrolls to the rest.
+    #[serde(alias = "max_results")]
+    pub rows_shown: usize,
     /// Paths whose contents never appear in file results.
     pub excluded_paths: Vec<String>,
 }
@@ -124,7 +129,8 @@ impl Default for Search {
         Self {
             everything_enabled: true,
             everything_instance: String::new(),
-            max_results: 9,
+            steam_enabled: true,
+            rows_shown: 9,
             excluded_paths: vec![
                 "C:\\Windows\\Prefetch\\".into(),
                 "C:\\Windows\\WinSxS\\".into(),

@@ -39,12 +39,12 @@ const ANSWER_LABEL_HEIGHT: f32 = 18.0;
 /// How long the card says "Copied" after it is clicked.
 const COPIED_NOTICE: Duration = Duration::from_millis(1500);
 
-/// At least the height of the search view with `max_results` results, in points
+/// At least the height of the search view with `rows_shown` results, in points
 /// (each row with its spacing, plus the status line under the list, are rounded up).
-pub fn tallest_height(max_results: usize) -> f32 {
+pub fn tallest_height(rows_shown: usize) -> f32 {
     const ROW_WITH_SPACING_AT_MOST: f32 = ROW_HEIGHT + 8.0;
     const STATUS_LINE_AT_MOST: f32 = 40.0;
-    CAPSULE_HEIGHT + GAP + 2.0 * PANEL_PADDING + max_results as f32 * ROW_WITH_SPACING_AT_MOST + STATUS_LINE_AT_MOST
+    CAPSULE_HEIGHT + GAP + 2.0 * PANEL_PADDING + rows_shown as f32 * ROW_WITH_SPACING_AT_MOST + STATUS_LINE_AT_MOST
 }
 
 /// Draws the search view and returns its height.
@@ -341,61 +341,150 @@ fn result_menu(ui: &mut Ui, item: &ResultItem, pinned: bool, actions: &mut Vec<A
 }
 
 fn results_list(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let results = std::mem::take(&mut app.results);
+    let query = app.results_query.clone();
+    let list = ResultList {
+        id: Id::unique("results"),
+        query: &query,
+        items: &results,
+        selected: (app.active_shape != ActiveShape::AnswerCard).then_some(app.selected),
+        rows_shown: app.config.search.rows_shown,
+        on_click: RowAction::Launch,
+    };
+    let pointed_at = result_list(app, ui, list, actions);
+    app.results = results;
+    if let Some(index) = pointed_at {
+        app.selected = index;
+        app.active_shape = ActiveShape::Results;
+    }
+}
+
+/// What clicking a result row, or Enter on the selected one, does.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RowAction {
+    Launch,
+    TogglePin,
+}
+
+impl RowAction {
+    pub fn action(self, item: &ResultItem) -> Action {
+        match self {
+            RowAction::Launch => Action::Launch(item.target.clone()),
+            RowAction::TogglePin => Action::TogglePin { name: item.title.clone(), target: item.target.clone() },
+        }
+    }
+}
+
+/// A list of results, `rows_shown` rows tall, scrolling to the rest.
+pub struct ResultList<'a> {
+    /// Its highlight and scroll position are kept under this.
+    pub id: Id,
+    /// The query the results are for; a new one starts the list at the top.
+    pub query: &'a str,
+    pub items: &'a [ResultItem],
+    /// The highlighted row, if any. When it changes, the list scrolls to it.
+    pub selected: Option<usize>,
+    pub rows_shown: usize,
+    pub on_click: RowAction,
+}
+
+/// Draws the list; returns the row the pointer moved onto, if any. Only the rows in
+/// view are laid out.
+pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions: &mut Vec<Action>) -> Option<usize> {
     let p = app.palette;
-    let results = app.results.clone();
-    // The highlight slides to the selected row, beneath the rows.
-    let highlight = ui.painter().add(egui::Shape::Noop);
-    let mut selected_rect = None;
-    for (index, item) in results.iter().enumerate() {
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-        if response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
-            app.selected = index;
-            app.active_shape = ActiveShape::Results;
-        }
-        if index == app.selected && app.active_shape != ActiveShape::AnswerCard {
-            selected_rect = Some(rect);
-        }
+    let ctx = ui.ctx().clone();
+    let spacing = ui.spacing().item_spacing.y;
+    let pitch = ROW_HEIGHT + spacing;
+    let selected_last_frame_id = list.id.with("selected last frame");
+    let selection_moved = ctx.data(|d| d.get_temp::<Option<usize>>(selected_last_frame_id)) != Some(list.selected);
+    ctx.data_mut(|d| d.insert_temp(selected_last_frame_id, list.selected));
+    let mut pointed_at = None;
+    // A thin bar at the right edge while there are rows out of view, wider under the pointer.
+    ui.spacing_mut().scroll = egui::style::ScrollStyle { dormant_handle_opacity: 0.4, ..egui::style::ScrollStyle::floating() };
+    egui::ScrollArea::vertical()
+        .id_salt((list.id, list.query))
+        .max_height(list.rows_shown.max(1) as f32 * pitch - spacing)
+        .auto_shrink([false, true])
+        .show_rows(ui, ROW_HEIGHT, list.items.len(), |ui, in_view| {
+            // The highlight slides to the selected row, beneath the rows.
+            let highlight = ui.painter().add(egui::Shape::Noop);
+            let left = ui.max_rect().left();
+            let width = ui.available_width();
+            let first_row_top = ui.max_rect().top() - in_view.start as f32 * pitch;
+            for index in in_view {
+                let item = &list.items[index];
+                let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+                if response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                    pointed_at = Some(index);
+                }
+                let pinned = app.config.is_pinned(&item.target);
+                result_row(app, ui, rect, item, pinned);
+                let response = match list.on_click {
+                    RowAction::TogglePin => response.on_hover_text(if pinned { "Click to unpin" } else { "Click to pin" }),
+                    RowAction::Launch => response,
+                };
+                if response.clicked() {
+                    actions.push(list.on_click.action(item));
+                }
+                response.context_menu(|ui| result_menu(ui, item, pinned, actions));
+            }
+            if let Some(selected) = list.selected.filter(|&index| index < list.items.len()) {
+                let offset = motion::ease(&ctx, list.id.with("highlight"), selected as f32 * pitch, motion::QUICK);
+                let rect = Rect::from_min_size(pos2(left, first_row_top + offset), vec2(width, ROW_HEIGHT));
+                ui.painter().set(highlight, selection_highlight(p, rect));
+                if selection_moved {
+                    let row = Rect::from_min_size(pos2(left, first_row_top + selected as f32 * pitch), vec2(width, ROW_HEIGHT));
+                    ui.scroll_to_rect(row, None);
+                }
+            }
+        });
+    pointed_at
+}
 
-        let icon_rect = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(ROW_ICON, ROW_ICON));
-        draw_icon(app, ui, &item.target, item.kind, icon_rect);
+/// One result: its icon, name, and path under the name, with what it is on the right.
+fn result_row(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, item: &ResultItem, pinned: bool) {
+    let p = app.palette;
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(ROW_ICON, ROW_ICON));
+    draw_icon(app, ui, &item.target, item.kind, icon_rect);
 
-        let pinned = app.config.is_pinned(&item.target);
-        let steam_game = matches!(item.target, LaunchTarget::SteamGame { .. });
-        let badge = match item.kind {
-            ResultKind::App if steam_game && pinned => "Pinned Steam game",
-            ResultKind::App if steam_game => "Steam game",
-            ResultKind::App if pinned => "Pinned app",
-            ResultKind::App => "App",
-            ResultKind::File if pinned => "Pinned file",
-            ResultKind::File => "File",
-            ResultKind::Folder if pinned => "Pinned folder",
-            ResultKind::Folder => "Folder",
-        };
-        let badge_galley = ui.painter().layout_no_wrap(badge.to_owned(), theme::text(12.0), p.text_faint);
-        let badge_pos = pos2(rect.right() - 14.0 - badge_galley.size().x, rect.center().y - badge_galley.size().y / 2.0);
-        ui.painter().galley(badge_pos, badge_galley.clone(), p.text_faint);
+    let steam_game = matches!(item.target, LaunchTarget::SteamGame { .. });
+    let badge = match item.kind {
+        ResultKind::App if steam_game && pinned => "Pinned Steam game",
+        ResultKind::App if steam_game => "Steam game",
+        ResultKind::App if pinned => "Pinned app",
+        ResultKind::App => "App",
+        ResultKind::File if pinned => "Pinned file",
+        ResultKind::File => "File",
+        ResultKind::Folder if pinned => "Pinned folder",
+        ResultKind::Folder => "Folder",
+    };
+    let badge_galley = ui.painter().layout_no_wrap(badge.to_owned(), theme::text(12.0), p.text_faint);
+    let badge_pos = pos2(rect.right() - 14.0 - badge_galley.size().x, rect.center().y - badge_galley.size().y / 2.0);
+    ui.painter().galley(badge_pos, badge_galley, p.text_faint);
 
-        let text_left = icon_rect.right() + 14.0;
-        let text_width = (badge_pos.x - 16.0 - text_left).max(40.0);
-        let title = elided(ui, &item.title, theme::semibold(15.0), p.text, text_width);
-        let has_subtitle = item.kind != ResultKind::App;
-        let title_y = if has_subtitle { rect.top() + 7.0 } else { rect.center().y - title.size().y / 2.0 };
-        ui.painter().galley(pos2(text_left, title_y), title, p.text);
-        if has_subtitle {
-            let subtitle = elided(ui, &item.subtitle, theme::text(12.0), p.text_muted, text_width);
-            ui.painter().galley(pos2(text_left, rect.top() + 28.0), subtitle, p.text_muted);
-        }
-
-        if response.clicked() {
-            actions.push(Action::Launch(item.target.clone()));
-        }
-        response.context_menu(|ui| result_menu(ui, item, pinned, actions));
+    let text_left = icon_rect.right() + 14.0;
+    let text_width = (badge_pos.x - 16.0 - text_left).max(40.0);
+    let title = elided(ui, &item.title, theme::semibold(15.0), p.text, text_width);
+    let has_subtitle = !item.subtitle.is_empty();
+    let title_y = if has_subtitle { rect.top() + 7.0 } else { rect.center().y - title.size().y / 2.0 };
+    ui.painter().galley(pos2(text_left, title_y), title, p.text);
+    if has_subtitle {
+        let path = fit_path(ui, &item.subtitle, theme::text(12.0), text_width);
+        let subtitle = elided(ui, &path, theme::text(12.0), p.text_muted, text_width);
+        ui.painter().galley(pos2(text_left, rect.top() + 28.0), subtitle, p.text_muted);
     }
-    if let Some(target) = selected_rect {
-        let top = motion::ease(ui.ctx(), Id::unique("result highlight"), target.top(), motion::QUICK);
-        let rect = Rect::from_min_size(pos2(target.left(), top), target.size());
-        ui.painter().set(highlight, selection_highlight(p, rect));
+}
+
+/// `path` shortened to fit `width`: its drive, "…", and as many of the folders nearest
+/// its end as fit. Text that is not a path, or fits, comes back as it is.
+pub fn fit_path(ui: &Ui, path: &str, font: FontId, width: f32) -> String {
+    let fits = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x <= width;
+    let parts: Vec<&str> = path.split('\\').collect();
+    if parts.len() < 3 || fits(path) {
+        return path.to_owned();
     }
+    let shortened = |kept_at_end: usize| format!("{}\\…\\{}", parts[0], parts[parts.len() - kept_at_end..].join("\\"));
+    (1..parts.len() - 1).rev().map(shortened).find(|candidate| fits(candidate)).unwrap_or_else(|| shortened(1))
 }
 
 /// The selected row's fill, with the accent bar at its left.
@@ -473,7 +562,9 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                     actions.push(Action::Launch(pin.target.clone()));
                 }
                 let count = pins.len();
-                response.on_hover_text(&pin.name).context_menu(|ui| {
+                let location = app.pin_as_result(pin, &[]).subtitle;
+                let hover_text = if location.is_empty() { pin.name.clone() } else { format!("{}\n{location}", pin.name) };
+                response.on_hover_text(hover_text).context_menu(|ui| {
                     if menu_entry(ui, glyph::OPEN, "Open") {
                         actions.push(Action::Launch(pin.target.clone()));
                     }

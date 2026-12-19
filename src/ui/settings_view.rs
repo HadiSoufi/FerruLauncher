@@ -1,7 +1,12 @@
 //! The settings page: its pages listed down the left, the chosen page's settings on the
 //! right, in cards of rows. Every change is saved and applied as soon as it is made.
 
-use super::{Action, LauncherApp, ViewHeight, motion, search_view::SHAPE_RADIUS, theme, theme::glyph};
+use super::{
+    Action, LauncherApp, PIN_SEARCH_ROWS_SHOWN, ViewHeight, motion,
+    search_view::{self, SHAPE_RADIUS},
+    theme,
+    theme::glyph,
+};
 use crate::{
     answers::MODEL_NAME,
     config::{AnswerPosition, Backdrop, data_dir},
@@ -25,6 +30,8 @@ const HEADER_HEIGHT: f32 = 44.0;
 const NAV_ROW_HEIGHT: f32 = 36.0;
 /// Cards and sidebar rows: concentric with the page's corners.
 const CARD_RADIUS: u8 = (SHAPE_RADIUS - PADDING) as u8;
+/// Corners of a dragged pin's row where they do not meet the card's corners.
+const DRAGGED_ROW_RADIUS: u8 = 6;
 /// Inside a card row, around its text and control.
 const ROW_PADDING: egui::Vec2 = egui::Vec2::new(16.0, 11.0);
 /// Between a row's text and its control.
@@ -248,7 +255,7 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         rows.row("Close on losing focus", None, |ui| {
             toggle(ui, p, &mut config.behaviour.hide_when_focus_lost);
         });
-        rows.row("Start with Windows", None, |ui| {
+        rows.row("Launch on startup", None, |ui| {
             toggle(ui, p, &mut config.behaviour.start_with_windows);
         });
     });
@@ -280,10 +287,10 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
     });
     card(ui, p, |rows| {
         rows.row("Background", None, |ui| {
-            segmented(ui, p, &mut appearance.backdrop, &[(Backdrop::Glass, "Glass"), (Backdrop::Solid, "Solid")], None);
+            segmented(ui, p, &mut appearance.backdrop, &[(Backdrop::Glass, "Acrylic"), (Backdrop::Solid, "Solid")], None);
         });
         rows.shown_when(appearance.backdrop == Backdrop::Glass, |rows| {
-            rows.row("Tint opacity", None, |ui| {
+            rows.row("Opacity", None, |ui| {
                 ui.add(
                     egui::Slider::new(&mut appearance.tint_opacity, 0.0..=1.0)
                         .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
@@ -310,20 +317,31 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
 
 fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
     let p = app.palette;
+    let everything_problem = app.everything_problem.as_ref().map(|problem| format!("{problem}; using Windows Search"));
     let search = &mut app.config.search;
     card(ui, p, |rows| {
-        rows.row("Max results", None, |ui| {
-            ui.add(egui::Slider::new(&mut search.max_results, 3..=20));
+        rows.row("Rows shown", Some("The list scrolls to the rest"), |ui| {
+            ui.add(egui::Slider::new(&mut search.rows_shown, 3..=20));
         });
     });
     card(ui, p, |rows| {
-        rows.row("File search", None, |ui| {
+        let warning = everything_problem.as_deref().filter(|_| search.everything_enabled);
+        rows.row_with_warning("Everything", Some("Windows Search is used when it is off"), warning, |ui| {
             toggle(ui, p, &mut search.everything_enabled);
         });
         rows.shown_when(search.everything_enabled, |rows| {
             rows.row("Everything instance", None, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
             });
+        });
+    });
+    card(ui, p, |rows| {
+        rows.row("Steam", Some("List installed games"), |ui| {
+            toggle(ui, p, &mut search.steam_enabled);
+        });
+    });
+    card(ui, p, |rows| {
+        rows.shown_when(true, |rows| {
             rows.block("Excluded folders", None, |ui| {
                 let new_path_id = Id::unique("new-excluded-path");
                 let mut new_path: String = ui.data_mut(|d| d.get_temp(new_path_id).unwrap_or_default());
@@ -417,53 +435,91 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = app.palette;
     pin_search(app, ui, actions);
     let pins = app.config.pinned.clone();
-    let mut new_order = pins.clone();
-    let mut changed = false;
-    let icons: Vec<Option<TextureId>> = pins.iter().map(|pin| app.icons.get(&pin.target).map(|t| t.id())).collect();
-    card(ui, p, |rows| rows.shown_when(true, |rows| {
-        if pins.is_empty() {
-            rows.row("No pins", Some("Search above, or press Ctrl+P on a search result"), |_| {});
+    let shown: Vec<(Option<TextureId>, String)> =
+        pins.iter().map(|pin| (app.icons.get(&pin.target).map(|t| t.id()), app.pin_as_result(pin, &[]).subtitle)).collect();
+    let dragged = app.dragged_pin.clone();
+    let mut unpin = None;
+    let mut drag_started = None;
+    // Each row's vertical extent, for finding the row under the pointer.
+    let mut row_spans = Vec::with_capacity(pins.len());
+    card(ui, p, |rows| {
+        rows.shown_when(true, |rows| {
+            if pins.is_empty() {
+                rows.row("No pins", Some("Search above, or press Ctrl+P on a search result"), |_| {});
+            }
+            for (index, (pin, (icon, location))) in pins.iter().zip(&shown).enumerate() {
+                let backdrop = rows.ui.painter().add(egui::Shape::Noop);
+                let laid_out = rows.item(*icon, &pin.name, Detail::Path(location), |ui| {
+                    let unpin_button = egui::Button::new(egui::RichText::new(glyph::UNPIN).font(theme::icon(12.0)));
+                    if ui.add(unpin_button).on_hover_text("Unpin").clicked() {
+                        unpin = Some(pin.target.clone());
+                    }
+                });
+                let grab_area = laid_out.row.with_max_x(laid_out.control.left() - ROW_GAP / 2.0);
+                let response = rows.ui.interact(grab_area, Id::unique(("pinned row", &pin.target)), Sense::drag());
+                if response.drag_started() {
+                    drag_started = Some(pin.target.clone());
+                }
+                response.on_hover_cursor(egui::CursorIcon::Grab);
+                if dragged.as_ref() == Some(&pin.target) {
+                    // The first and last rows' outer corners are the card's own.
+                    let top = if index == 0 { CARD_RADIUS } else { DRAGGED_ROW_RADIUS };
+                    let bottom = if index + 1 == pins.len() { CARD_RADIUS } else { DRAGGED_ROW_RADIUS };
+                    let radius = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
+                    rows.ui.painter().set(
+                        backdrop,
+                        egui::Shape::Vec(vec![
+                            egui::Shape::rect_filled(laid_out.row, radius, p.selection),
+                            egui::Shape::rect_stroke(laid_out.row, radius, Stroke::new(1.0, p.accent), StrokeKind::Inside),
+                        ]),
+                    );
+                }
+                row_spans.push(laid_out.row.y_range());
+            }
+        })
+    });
+    if let Some(target) = unpin {
+        app.config.pinned.retain(|pin| pin.target != target);
+    }
+    if drag_started.is_some() {
+        app.dragged_pin = drag_started;
+    }
+    // While a pin is dragged, it moves to the row under the pointer, and the list is
+    // saved as it changes.
+    if let Some(target) = app.dragged_pin.clone() {
+        match ui.input(|i| i.pointer.primary_down().then_some(i.pointer.interact_pos()).flatten()) {
+            Some(pointer) if !row_spans.is_empty() => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let over = row_spans.iter().position(|span| pointer.y < span.max).unwrap_or(row_spans.len() - 1);
+                let from = app.config.pinned.iter().position(|pin| pin.target == target);
+                if let Some(from) = from
+                    && from != over
+                {
+                    let pin = app.config.pinned.remove(from);
+                    app.config.pinned.insert(over, pin);
+                }
+            }
+            _ => app.dragged_pin = None,
         }
-        for (index, pin) in pins.iter().enumerate() {
-            rows.item(icons[index], &pin.name, |ui| {
-                let icon_button = |ui: &mut Ui, g: &str, tip: &str, enabled: bool| {
-                    ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(g).font(theme::icon(12.0))))
-                        .on_hover_text(tip)
-                        .clicked()
-                };
-                // Right-to-left layout: listed last to first.
-                if icon_button(ui, glyph::UNPIN, "Unpin", true) {
-                    new_order.retain(|p| p.target != pin.target);
-                    changed = true;
-                }
-                if icon_button(ui, glyph::RIGHT, "Move right", index + 1 < pins.len()) {
-                    new_order.swap(index, index + 1);
-                    changed = true;
-                }
-                if icon_button(ui, glyph::LEFT, "Move left", index > 0) {
-                    new_order.swap(index, index - 1);
-                    changed = true;
-                }
-            });
-        }
-    }));
-    if changed {
-        app.config.pinned = new_order;
     }
 }
 
-/// A search box for apps, games, files and folders to pin, with its results under it.
-/// Enter pins the first result.
+/// A search box for apps, games, files and folders to pin, with the main search's results
+/// for it under it, in the same rows. Clicking a row, or Enter on the highlighted one,
+/// pins or unpins it; the arrow keys move the highlight.
 fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     const FIELD_HEIGHT: f32 = 40.0;
     let p = app.palette;
-    let (icons, config) = (&mut app.icons, &app.config);
-    let results: Vec<_> = app
-        .pin_search_results
-        .iter()
-        .map(|item| (item.clone(), icons.get(&item.target).map(|t| t.id()), config.is_pinned(&item.target)))
-        .collect();
+    let field_id = Id::unique("pin-search");
     let searching = !app.pin_search.trim().is_empty();
+    let result_count = app.pin_search_results.len();
+    if searching && result_count > 0 && ui.memory(|m| m.has_focus(field_id)) {
+        let (down, up) = ui.input_mut(|i| {
+            (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+        });
+        let step = isize::from(down) - isize::from(up);
+        app.pin_search_selected = (app.pin_search_selected as isize + step).rem_euclid(result_count as isize) as usize;
+    }
     card(ui, p, |rows| {
         let ui = &mut *rows.ui;
         let (field_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_HEIGHT), Sense::hover());
@@ -473,48 +529,51 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         let field = ui.put(
             text_rect,
             egui::TextEdit::singleline(&mut app.pin_search)
-                .id(Id::unique("pin-search"))
+                .id(field_id)
                 .frame(egui::Frame::NONE)
                 .font(theme::text(14.0))
                 .text_color(p.text)
-                .hint_text(egui::RichText::new("Search apps, games and files").color(p.text_faint))
+                .hint_text(egui::RichText::new("Search apps, games and files to pin").color(p.text_faint))
                 .align(Align2::LEFT_CENTER)
                 .desired_width(text_rect.width()),
         );
         if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            if let Some((item, _, false)) = results.first() {
-                actions.push(Action::TogglePin { name: item.title.clone(), target: item.target.clone() });
+            if let Some(item) = app.pin_search_results.get(app.pin_search_selected) {
+                actions.push(search_view::RowAction::TogglePin.action(item));
             }
             field.request_focus();
         }
         rows.count = 1;
         rows.shown_when(searching, |rows| {
-            for (item, icon, pinned) in &results {
-                rows.row_with_icon(Some(*icon), &item.title, Detail::Path(&item.subtitle), None, |ui| {
-                    if *pinned {
-                        ui.add_enabled(false, egui::Button::new("Pinned"));
-                    } else if ui.button("Pin").clicked() {
-                        actions.push(Action::TogglePin { name: item.title.clone(), target: item.target.clone() });
-                    }
-                });
-            }
-            if results.is_empty() {
+            if app.pin_search_results.is_empty() {
                 rows.row("No results", None, |_| {});
+                return;
             }
+            rows.divider();
+            let ui = &mut *rows.ui;
+            let results = std::mem::take(&mut app.pin_search_results);
+            let query = app.pin_search.clone();
+            let list = search_view::ResultList {
+                id: Id::unique("pin search results"),
+                query: &query,
+                items: &results,
+                selected: Some(app.pin_search_selected),
+                rows_shown: PIN_SEARCH_ROWS_SHOWN.min(app.config.search.rows_shown),
+                on_click: search_view::RowAction::TogglePin,
+            };
+            ui.add_space(4.0);
+            let pointed_at = egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(4, 0))
+                .show(ui, |ui| search_view::result_list(app, ui, list, actions))
+                .inner;
+            ui.add_space(4.0);
+            app.pin_search_results = results;
+            if let Some(index) = pointed_at {
+                app.pin_search_selected = index;
+            }
+            rows.count += 1;
         });
     });
-}
-
-/// `path` shortened to fit `width`: its drive, "…", and as many of the folders nearest
-/// its end as fit. Text that is not a path, or fits, comes back as it is.
-fn fit_path(ui: &Ui, path: &str, font: egui::FontId, width: f32) -> String {
-    let fits = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x <= width;
-    let parts: Vec<&str> = path.split('\\').collect();
-    if parts.len() < 3 || fits(path) {
-        return path.to_owned();
-    }
-    let shortened = |kept_at_end: usize| format!("{}\\…\\{}", parts[0], parts[parts.len() - kept_at_end..].join("\\"));
-    (1..parts.len() - 1).rev().map(shortened).find(|candidate| fits(candidate)).unwrap_or_else(|| shortened(1))
 }
 
 /// A raised card of setting rows, divided by hairlines.
@@ -577,6 +636,12 @@ impl<'a> From<Option<&'a str>> for Detail<'a> {
     }
 }
 
+/// Where a row went: the whole row, and its control.
+struct LaidOutRow {
+    row: Rect,
+    control: Rect,
+}
+
 struct Rows<'a> {
     ui: &'a mut Ui,
     p: theme::Palette,
@@ -605,17 +670,17 @@ impl Rows<'_> {
     /// A setting: its name, and a description under it, on the left; its control on
     /// the right, centred against the text.
     fn row<'d>(&mut self, title: &str, detail: impl Into<Detail<'d>>, control: impl FnOnce(&mut Ui)) {
-        self.row_with_icon(None, title, detail.into(), None, control);
+        let _ = self.row_with_icon(None, title, detail.into(), None, control);
     }
 
     /// A row with a line under its description in the warning colour.
     fn row_with_warning(&mut self, title: &str, description: Option<&str>, warning: Option<&str>, control: impl FnOnce(&mut Ui)) {
-        self.row_with_icon(None, title, description.into(), warning, control);
+        let _ = self.row_with_icon(None, title, description.into(), warning, control);
     }
 
     /// A row led by an icon, such as a pinned item.
-    fn item(&mut self, icon: Option<TextureId>, title: &str, control: impl FnOnce(&mut Ui)) {
-        self.row_with_icon(Some(icon), title, Detail::None, None, control);
+    fn item(&mut self, icon: Option<TextureId>, title: &str, detail: Detail, control: impl FnOnce(&mut Ui)) -> LaidOutRow {
+        self.row_with_icon(Some(icon), title, detail, None, control)
     }
 
     /// `icon`: None for no icon column; Some(None) for an icon not loaded yet.
@@ -626,7 +691,7 @@ impl Rows<'_> {
         detail: Detail,
         warning: Option<&str>,
         control: impl FnOnce(&mut Ui),
-    ) {
+    ) -> LaidOutRow {
         const ICON_SIZE: f32 = 22.0;
         self.divider();
         let p = self.p;
@@ -644,7 +709,7 @@ impl Rows<'_> {
             Detail::Text(text) => Some(ui.painter().layout(text.to_owned(), theme::text(12.0), p.text_muted, text_width)),
             Detail::Path(path) => {
                 let mut job = egui::text::LayoutJob::simple(
-                    fit_path(ui, path, theme::text(12.0), text_width),
+                    search_view::fit_path(ui, path, theme::text(12.0), text_width),
                     theme::text(12.0),
                     p.text_muted,
                     text_width,
@@ -695,6 +760,7 @@ impl Rows<'_> {
             ui.ctx().request_discard("a settings row's control changed width");
             ui.ctx().request_repaint();
         }
+        LaidOutRow { row: rect, control: control_ui.min_rect() }
     }
 
     /// A setting whose control is too wide to sit beside its name: name and
