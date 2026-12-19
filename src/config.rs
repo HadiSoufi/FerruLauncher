@@ -100,11 +100,14 @@ impl Default for Appearance {
 pub struct Hotkeys {
     /// The shortcut that shows and hides the launcher.
     pub launch_with: Shortcut,
+    /// While the shortcut is a Win tap, Windows sees a Windows key press only once another
+    /// key joins it, so Start never opens from the key.
+    pub keep_start_closed: bool,
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Self { launch_with: Shortcut::Tap(Modifier::Win) }
+        Self { launch_with: Shortcut::Tap(Modifier::Win), keep_start_closed: true }
     }
 }
 

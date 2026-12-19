@@ -12,7 +12,7 @@ use crate::{
     answers::MODEL_NAME,
     config::{AnswerPosition, Backdrop, LaunchTarget, config_path},
     hotkey,
-    shortcut::Shortcut,
+    shortcut::{Modifier, Shortcut},
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, UiBuilder,
@@ -225,6 +225,11 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 if shortcut_button(ui, p, shortcut, recording).clicked() {
                     actions.push(if recording { Action::StopRecordingShortcut } else { Action::RecordShortcut });
                 }
+            });
+        });
+        rows.shown_when(shortcut == Shortcut::Tap(Modifier::Win), |rows| {
+            rows.row("Keep Start menu closed", Some("The Windows key opens only the launcher"), |ui| {
+                toggle(ui, p, &mut config.hotkeys.keep_start_closed);
             });
         });
         rows.row("Close on losing focus", None, |ui| {

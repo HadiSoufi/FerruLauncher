@@ -19,7 +19,10 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
+    System::{
+        Shutdown::LockWorkStation,
+        Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
+    },
     UI::{
         Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
@@ -28,7 +31,7 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
-            LLKHF_INJECTED, MSG, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            LLKHF_EXTENDED, LLKHF_INJECTED, MSG, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
             WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
         },
     },
@@ -48,6 +51,7 @@ const STOP_RECORDING_MESSAGE: u32 = WM_APP + 3;
 const HOOK_REINSTALL_MS: u32 = 2000;
 
 static SHORTCUT: Mutex<Option<Shortcut>> = Mutex::new(None);
+static KEEP_START_CLOSED: AtomicBool = AtomicBool::new(false);
 /// Windows refused the combination: another program, or Windows itself, has it.
 static REGISTRATION_FAILED: AtomicBool = AtomicBool::new(false);
 static HOTKEY_THREAD: MessageThread = MessageThread::new();
@@ -57,6 +61,19 @@ thread_local! {
     static DETECTOR: RefCell<Option<TapDetector>> = const { RefCell::new(None) };
     static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
     static WINDOWS_KEY_HELD: Cell<bool> = const { Cell::new(false) };
+    static WIN_PRESS: Cell<WinPress> = const { Cell::new(WinPress::Up) };
+}
+
+/// A Windows key press while Start is kept closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinPress {
+    Up,
+    /// This key is down, kept from Windows: nothing else has been pressed with it.
+    HeldBack(u16),
+    /// Windows was sent the press, just ahead of the key that joined it.
+    PassedOn,
+    /// Joined by L: the launcher locked the computer, since Windows ignores a sent Win+L.
+    Locked,
 }
 
 /// Sends these key events as if typed.
@@ -73,6 +90,49 @@ fn release_without_effect(modifier_vk: u16) {
     let extended = [VK_LWIN.0, VK_RWIN.0, VK_RMENU.0, VK_RCONTROL.0].contains(&modifier_vk);
     let release = if extended { KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY } else { KEYEVENTF_KEYUP };
     send_keys([(UNASSIGNED_KEY, KEYBD_EVENT_FLAGS(0)), (UNASSIGNED_KEY, KEYEVENTF_KEYUP), (modifier_vk, release)]);
+}
+
+const KEY_L: u16 = 0x4C;
+
+/// While Start is kept closed, holds a Windows key press back from Windows until another
+/// key joins it, then sends Windows the press followed by that key. Returns whether this
+/// key event is kept from Windows.
+fn hold_back_windows_key(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
+    if !KEEP_START_CLOSED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let vk = info.vkCode as u16;
+    let press = WIN_PRESS.get();
+    if Modifier::of_key(vk) == Some(Modifier::Win) {
+        if down {
+            if press == WinPress::Locked {
+                // Its release came on the lock screen, where the hook sees no keys.
+                DETECTOR.with(|detector| *detector.borrow_mut() = None);
+            }
+            if press != WinPress::PassedOn {
+                WIN_PRESS.set(WinPress::HeldBack(vk));
+            }
+            return press != WinPress::PassedOn;
+        }
+        WIN_PRESS.set(WinPress::Up);
+        return press != WinPress::PassedOn;
+    }
+    let WinPress::HeldBack(windows_key) = press else { return false };
+    if !down {
+        return false;
+    }
+    if vk == KEY_L {
+        WIN_PRESS.set(WinPress::Locked);
+        event_log::write("Win+L: locked the computer");
+        unsafe {
+            let _ = LockWorkStation();
+        }
+        return true;
+    }
+    WIN_PRESS.set(WinPress::PassedOn);
+    let extended = if info.flags.0 & LLKHF_EXTENDED.0 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+    send_keys([(windows_key, KEYEVENTF_EXTENDEDKEY), (vk, extended)]);
+    true
 }
 
 /// The recorder's decision on a key, while one is recording or finishing.
@@ -97,7 +157,9 @@ fn record_key(vk: u16, down: bool) -> Option<KeyDecision> {
 }
 
 /// Watches for a tap of the tap key; Some when the event is swallowed.
-fn watch_for_tap(vk: u16, down: bool) -> Option<LRESULT> {
+/// `held_back`: `hold_back_windows_key` kept this event from Windows, so a tap needs no
+/// masking.
+fn watch_for_tap(vk: u16, down: bool, held_back: bool) -> Option<LRESULT> {
     let Some(Shortcut::Tap(key)) = *lock(&SHORTCUT) else { return None };
     let now = Instant::now();
     DETECTOR.with(|slot| {
@@ -113,7 +175,7 @@ fn watch_for_tap(vk: u16, down: bool) -> Option<LRESULT> {
         match detector.on_key_up(vk, now)? {
             TapKeyRelease::Tap { held } => {
                 let kept_from_windows = key.acts_when_pressed_alone();
-                if kept_from_windows {
+                if kept_from_windows && !held_back {
                     release_without_effect(vk);
                 }
                 signal::request_toggle(ToggleSource::ShortcutTap);
@@ -131,7 +193,8 @@ fn watch_for_tap(vk: u16, down: bool) -> Option<LRESULT> {
                     TapKeyRelease::WithAnotherKey => "part of a shortcut".to_string(),
                     _ => "without its press being seen".to_string(),
                 };
-                event_log::write(format_args!("{} released, {how}; passed on to Windows", key.name()));
+                let to = if held_back { "kept from Windows" } else { "passed on to Windows" };
+                event_log::write(format_args!("{} released, {how}; {to}", key.name()));
                 None
             }
         }
@@ -166,9 +229,18 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                         return LRESULT(1);
                     }
                 }
-            } else if let Some(swallowed) = watch_for_tap(vk, down) {
-                WINDOWS_KEY_HELD.set(false);
-                return swallowed;
+            } else {
+                let held_back = hold_back_windows_key(info, down);
+                if let Some(swallowed) = watch_for_tap(vk, down, held_back) {
+                    WINDOWS_KEY_HELD.set(false);
+                    return swallowed;
+                }
+                if held_back {
+                    if windows_key && !down {
+                        WINDOWS_KEY_HELD.set(false);
+                    }
+                    return LRESULT(1);
+                }
             }
             if windows_key && !down {
                 WINDOWS_KEY_HELD.set(false);
@@ -201,6 +273,8 @@ fn register_combination() {
 
 fn store(hotkeys: &Hotkeys) {
     *lock(&SHORTCUT) = Some(hotkeys.launch_with);
+    let win_tap = hotkeys.launch_with == Shortcut::Tap(Modifier::Win);
+    KEEP_START_CLOSED.store(win_tap && hotkeys.keep_start_closed, Ordering::Relaxed);
 }
 
 pub fn spawn(hotkeys: &Hotkeys) {
