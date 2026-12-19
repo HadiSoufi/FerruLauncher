@@ -1,6 +1,9 @@
 //! Fonts, glyphs and colours.
 
-use crate::{config::Appearance, window::BrightnessBehind};
+use crate::{
+    config::{Appearance, Backdrop},
+    window::{BrightnessBehind, brightness},
+};
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::Arc;
 
@@ -37,37 +40,24 @@ fn read_windows_font(file: &str) -> Option<Vec<u8>> {
 /// Uses Segoe UI for text and Segoe Fluent Icons for glyphs, when Windows has them.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let mut add = |name: &str, file: &str| -> bool {
-        match read_windows_font(file) {
-            Some(bytes) => {
-                fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
-                true
-            }
-            None => false,
-        }
+    let mut add = |name: &str, files: &[&str]| {
+        let bytes = files.iter().find_map(|file| read_windows_font(file))?;
+        fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        Some(name.to_owned())
     };
-    let has_regular = add("segoe", "segoeui.ttf");
-    let has_semibold = add("segoe-semibold", "seguisb.ttf");
-    let has_icons = add("fluent-icons", "SegoeIcons.ttf") || add("fluent-icons", "segmdl2.ttf");
+    let regular = add("segoe", &["segoeui.ttf"]);
+    let semibold = add("segoe-semibold", &["seguisb.ttf"]);
+    let icons = add("fluent-icons", &["SegoeIcons.ttf", "segmdl2.ttf"]);
 
     let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
-    if has_regular {
-        proportional.insert(0, "segoe".into());
+    if let Some(regular) = regular {
+        proportional.insert(0, regular);
     }
-    let mut semibold = Vec::new();
-    if has_semibold {
-        semibold.push("segoe-semibold".to_owned());
+    let fallbacks = proportional.clone();
+    for (family, first) in [(SEMIBOLD_FAMILY, semibold), (ICON_FAMILY, icons)] {
+        let fonts_in_order = first.into_iter().chain(fallbacks.iter().cloned()).collect();
+        fonts.families.insert(FontFamily::Name(family.into()), fonts_in_order);
     }
-    semibold.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
-    fonts.families.insert(FontFamily::Name(SEMIBOLD_FAMILY.into()), semibold);
-
-    let mut icons = Vec::new();
-    if has_icons {
-        icons.push("fluent-icons".to_owned());
-    }
-    icons.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
-    fonts.families.insert(FontFamily::Name(ICON_FAMILY.into()), icons);
-
     ctx.set_fonts(fonts);
 }
 
@@ -141,30 +131,20 @@ impl Palette {
         }
     }
 
-    /// The outline of every glass shape (the capsule, the results panel, the settings
-    /// page): `colour`, two points wide at 0.6 strength. egui blends edges in sRGB, so a
-    /// one-pixel line on a curve gives off less light, and unevenly, wherever it is split
-    /// across pixels, and from a distance its curves look stepped. Two pixels keep a
-    /// fully covered core at every angle; 0.6 strength gives the straight sides the
-    /// light a one-pixel line of `colour` would.
+    /// The outline of every glass shape: two points at 0.6 strength, because egui blends edges in sRGB.
     pub fn outline(&self, colour: Color32) -> egui::Stroke {
         egui::Stroke::new(2.0, colour.gamma_multiply(0.6))
     }
 
-    /// `windows` is used when the appearance asks to match Windows. Without glass the
-    /// tint is opaque, since nothing blurred lies behind it.
-    /// `behind`: how bright the screen is where the window is about to appear. The tint
-    /// is made more opaque than `appearance.tint_opacity` when that is needed to keep
-    /// text readable over it.
+    /// `windows` is used when the appearance matches Windows. The tint is opaque without glass,
+    /// and more opaque than configured when the screen `behind` would make text hard to read.
     pub fn new(appearance: &Appearance, windows: Option<WindowsColours>, has_glass: bool, behind: Option<BrightnessBehind>) -> Self {
         let matched = if appearance.match_windows { windows } else { None };
         let (tint, accent, dark) = match matched {
             Some(w) => (if w.dark_mode { DARK_MODE_TINT } else { LIGHT_MODE_TINT }, w.accent, w.dark_mode),
-            None => {
-                (appearance.tint, appearance.accent, brightness(appearance.tint) < 128.0)
-            }
+            None => (appearance.tint, appearance.accent, brightness(appearance.tint) < 128.0),
         };
-        let opacity = if appearance.backdrop == crate::config::Backdrop::Solid || !has_glass {
+        let opacity = if appearance.backdrop == Backdrop::Solid || !has_glass {
             1.0
         } else {
             let readable = behind.map_or(0.0, |behind| opacity_for_readable_text(dark, tint, behind));
@@ -247,11 +227,6 @@ pub fn apply_style(ctx: &egui::Context, palette: &Palette) {
         style.text_styles.insert(egui::TextStyle::Small, text(12.0));
         style.text_styles.insert(egui::TextStyle::Heading, semibold(20.0));
     });
-}
-
-/// Grey level (0–255) as the eye weighs red, green and blue.
-fn brightness([r, g, b]: [u8; 3]) -> f32 {
-    0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)
 }
 
 /// How bright the tinted glass may get, as a grey level, before muted text on it falls

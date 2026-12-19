@@ -51,10 +51,11 @@ pub fn list_installed_games() -> Vec<InstalledApp> {
         let Ok(entries) = fs::read_dir(library.join("steamapps")) else { continue };
         for entry in entries.flatten() {
             let file_name = entry.file_name().to_string_lossy().to_lowercase();
-            if file_name.starts_with("appmanifest_") && file_name.ends_with(".acf") {
-                if let Some(game) = read_manifest(&entry.path()) {
-                    games.push(game);
-                }
+            if file_name.starts_with("appmanifest_")
+                && file_name.ends_with(".acf")
+                && let Some(game) = read_manifest(&entry.path())
+            {
+                games.push(game);
             }
         }
     }
@@ -64,25 +65,20 @@ pub fn list_installed_games() -> Vec<InstalledApp> {
 
 /// The libraries in `libraryfolders.vdf`; Steam's own folder if the file is missing.
 fn library_folders(steam: &Path) -> Vec<PathBuf> {
-    let listed = fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf"))
-        .ok()
-        .map(|text| parse(&text))
-        .and_then(|root| root.into_iter().find(|(key, _)| key.eq_ignore_ascii_case("libraryfolders")))
-        .map(|(_, folders)| {
-            folders
-                .entries()
-                .iter()
-                .filter_map(|(_, folder)| folder.text("path"))
-                .map(PathBuf::from)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let file = fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")).unwrap_or_default();
+    let listed: Vec<PathBuf> = parse(&file)
+        .get("libraryfolders")
+        .map_or(&[][..], Vdf::entries)
+        .iter()
+        .filter_map(|(_, folder)| folder.text("path"))
+        .map(PathBuf::from)
+        .collect();
     if listed.is_empty() { vec![steam.to_path_buf()] } else { listed }
 }
 
 fn read_manifest(path: &Path) -> Option<InstalledApp> {
     let root = parse(&fs::read_to_string(path).ok()?);
-    let (_, state) = root.into_iter().find(|(key, _)| key.eq_ignore_ascii_case("AppState"))?;
+    let state = root.get("AppState")?;
     let app_id: u32 = state.text("appid")?.parse().ok()?;
     let name = state.text("name")?.to_string();
     let state_flags: u32 = state.text("StateFlags").and_then(|f| f.parse().ok()).unwrap_or(0);
@@ -118,12 +114,16 @@ impl Vdf {
         }
     }
 
-    /// The text under `key` in this section (keys compare without case).
+    /// The value under `key` in this section (keys compare without case).
+    fn get(&self, key: &str) -> Option<&Vdf> {
+        self.entries().iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, value)| value)
+    }
+
     fn text(&self, key: &str) -> Option<&str> {
-        self.entries().iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).and_then(|(_, value)| match value {
-            Vdf::Text(text) => Some(text.as_str()),
+        match self.get(key)? {
+            Vdf::Text(text) => Some(text),
             Vdf::Section(_) => None,
-        })
+        }
     }
 }
 
@@ -169,9 +169,9 @@ fn tokens(text: &str) -> Vec<Token> {
     tokens
 }
 
-fn parse(text: &str) -> Vec<(String, Vdf)> {
-    let mut tokens = tokens(text).into_iter();
-    parse_section(&mut tokens)
+/// The whole file, as one section.
+fn parse(text: &str) -> Vdf {
+    Vdf::Section(parse_section(&mut tokens(text).into_iter()))
 }
 
 /// Reads `key value` and `key { ... }` pairs until a closing brace or the end.

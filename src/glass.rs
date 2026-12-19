@@ -1,14 +1,8 @@
-//! The blurred backdrop behind the launcher's rounded shapes.
-//!
-//! The glass lives in a second window, kept directly beneath the launcher window with
-//! the same position, size and visibility (Windows draws a window's compositor visuals
-//! above its own pixels, so they cannot share one window). That window has no pixels
-//! of its own, only compositor visuals: each shape is a container clipped to a rounded
-//! rectangle, holding a sprite filled with the host backdrop brush (whatever is behind
-//! the window, blurred) and a sprite of the tint colour above it. Blur and tint share
-//! the clip, so they share one smooth edge, and everything else stays fully
-//! transparent. egui draws the outlines and content in the launcher window above it.
+//! The blurred backdrop behind the launcher's rounded shapes, in a second window kept just
+//! beneath the launcher's (compositor visuals draw above a window's own pixels). Each shape is
+//! a container clipped to it, holding the host backdrop brush and the tint above it.
 
+use crate::window::{self, RoundedRect};
 use windows::{
     System::DispatcherQueueController,
     UI::Composition::{
@@ -16,11 +10,8 @@ use windows::{
         ContainerVisual, Desktop::DesktopWindowTarget,
     },
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Dwm::{
-            DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_HOSTBACKDROPBRUSH,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
-        },
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Graphics::Dwm::DWMWA_USE_HOSTBACKDROPBRUSH,
         System::{
             LibraryLoader::GetModuleHandleW,
             WinRT::{
@@ -31,9 +22,9 @@ use windows::{
         UI::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, GetWindowRect, IsWindowVisible, RegisterClassW, SWP_HIDEWINDOW,
-                SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, WINDOW_EX_STYLE, WM_WINDOWPOSCHANGED, WNDCLASSW,
-                WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                SetWindowPos, WINDOW_EX_STYLE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_NOACTIVATE,
+                WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -41,15 +32,7 @@ use windows::{
 };
 use windows_numerics::{Vector2, Vector3};
 
-/// A rounded rectangle in physical pixels, relative to the window's client area.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct GlassShape {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub corner_radius: f32,
-}
+pub use crate::window::RoundedRect as GlassShape;
 
 /// The tint laid over the blur, as straight (not premultiplied) RGBA.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -67,7 +50,6 @@ struct Pane {
 }
 
 pub struct Glass {
-    /// The window under the launcher that shows the glass.
     backdrop_window: HWND,
     /// Runs the compositor's work on the UI thread; must outlive the compositor.
     _dispatcher: DispatcherQueueController,
@@ -75,11 +57,10 @@ pub struct Glass {
     _target: DesktopWindowTarget,
     root: ContainerVisual,
     backdrop: CompositionBrush,
-    /// Shared by every pane's tint sprite.
     tint_brush: CompositionColorBrush,
     panes: Vec<Pane>,
     /// What the panes currently show, so unchanged frames send nothing.
-    shown: Vec<GlassShape>,
+    shown: Vec<RoundedRect>,
     shown_tint: Tint,
     shown_opacity: f32,
 }
@@ -88,7 +69,7 @@ impl Glass {
     /// Creates the glass window under `launcher`. Call on the thread that owns
     /// `launcher`, which must run a message loop.
     pub fn new(launcher: HWND) -> Result<Self> {
-        let backdrop_window = createbackdrop_window()?;
+        let backdrop_window = create_backdrop_window()?;
         unsafe {
             SetWindowSubclass(launcher, Some(follow_launcher), FOLLOW_SUBCLASS_ID, backdrop_window.0 as usize).ok()?;
         }
@@ -126,7 +107,7 @@ impl Glass {
     }
 
     /// Shows glass behind exactly these shapes, and nowhere else.
-    pub fn set_shapes(&mut self, shapes: &[GlassShape], tint: Tint) {
+    pub fn set_shapes(&mut self, shapes: &[RoundedRect], tint: Tint) {
         if shapes == self.shown.as_slice() && tint == self.shown_tint {
             return;
         }
@@ -148,7 +129,7 @@ impl Glass {
         self.set_shapes(&[], self.shown_tint);
     }
 
-    fn try_set_shapes(&mut self, shapes: &[GlassShape], tint: Tint) -> Result<()> {
+    fn try_set_shapes(&mut self, shapes: &[RoundedRect], tint: Tint) -> Result<()> {
         if tint != self.shown_tint {
             self.tint_brush.SetColor(windows::UI::Color { A: tint.a, R: tint.r, G: tint.g, B: tint.b })?;
         }
@@ -157,14 +138,12 @@ impl Glass {
             let container = self.compositor.CreateContainerVisual()?;
             let outline = self.compositor.CreateRoundedRectangleGeometry()?;
             container.SetClip(&self.compositor.CreateGeometricClipWithGeometry(&outline)?)?;
-            let blur = self.compositor.CreateSpriteVisual()?;
-            blur.SetBrush(&self.backdrop)?;
-            blur.SetRelativeSizeAdjustment(whole)?;
-            let tint_layer = self.compositor.CreateSpriteVisual()?;
-            tint_layer.SetBrush(&self.tint_brush)?;
-            tint_layer.SetRelativeSizeAdjustment(whole)?;
-            container.Children()?.InsertAtTop(&blur)?;
-            container.Children()?.InsertAtTop(&tint_layer)?;
+            for brush in [&self.backdrop, &self.tint_brush.cast()?] {
+                let layer = self.compositor.CreateSpriteVisual()?;
+                layer.SetBrush(brush)?;
+                layer.SetRelativeSizeAdjustment(whole)?;
+                container.Children()?.InsertAtTop(&layer)?;
+            }
             self.root.Children()?.InsertAtTop(&container)?;
             self.panes.push(Pane { container, outline });
         }
@@ -187,36 +166,28 @@ impl Glass {
 
 const FOLLOW_SUBCLASS_ID: usize = 2;
 
-fn set_attribute<T>(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: &T) {
-    unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, attribute, value as *const T as *const _, std::mem::size_of::<T>() as u32);
-    }
-}
-
 unsafe extern "system" fn backdrop_window_procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
 /// A borderless window with no pixels of its own (no redirection bitmap), which never
 /// takes focus and stays out of Alt+Tab.
-fn createbackdrop_window() -> Result<HWND> {
+fn create_backdrop_window() -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW { lpfnWndProc: Some(backdrop_window_procedure), hInstance: instance.into(), lpszClassName: w!("LauncherGlass"), ..Default::default() };
         RegisterClassW(&class);
         let ex_style: WINDOW_EX_STYLE = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let hwnd = CreateWindowExW(ex_style, w!("LauncherGlass"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None)?;
-        set_attribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &BOOL(1));
-        set_attribute::<DWM_WINDOW_CORNER_PREFERENCE>(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
-        set_attribute::<u32>(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
-        crate::window::turn_off_animations(hwnd);
+        window::set_attribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &BOOL(1));
+        window::remove_dwm_border(hwnd);
+        window::turn_off_animations(hwnd);
         Ok(hwnd)
     }
 }
 
-/// Runs on every message to the launcher window: after it moves, resizes, shows,
-/// hides or changes place in the z-order, puts the backdrop window directly beneath
-/// it with the same rectangle and visibility.
+/// Subclasses the launcher window: after it moves, resizes, shows, hides or changes place
+/// in the z-order, puts the backdrop window directly beneath it with the same rectangle and visibility.
 unsafe extern "system" fn follow_launcher(
     launcher: HWND,
     message: u32,
@@ -226,20 +197,10 @@ unsafe extern "system" fn follow_launcher(
     backdrop_window: usize,
 ) -> LRESULT {
     if message == WM_WINDOWPOSCHANGED {
+        let (x, y, width, height) = window::screen_rect(launcher);
+        let visibility = if window::is_visible(launcher) { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
         unsafe {
-            let backdrop_window = HWND(backdrop_window as *mut _);
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(launcher, &mut rect);
-            let visibility = if IsWindowVisible(launcher).as_bool() { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-            let _ = SetWindowPos(
-                backdrop_window,
-                Some(launcher),
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOACTIVATE | visibility,
-            );
+            let _ = SetWindowPos(HWND(backdrop_window as *mut _), Some(launcher), x, y, width, height, SWP_NOACTIVATE | visibility);
         }
     }
     unsafe { DefSubclassProc(launcher, message, wparam, lparam) }

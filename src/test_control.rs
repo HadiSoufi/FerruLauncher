@@ -1,29 +1,17 @@
 //! Test mode's control channel: a local TCP connection (127.0.0.1 only) that drives
 //! the launcher without the OS keyboard, the mouse or window focus.
 //!
-//! One command per line. Each gets one reply line, sent only once the launcher has
-//! settled (files searched, icons loaded, window resized) and that frame is on
-//! screen, so the reply is the moment to take a screenshot.
-//!
-//! Commands:
-//!   show | hide                 show or hide the window (without activating it)
-//!   query TEXT                  replace the search text
-//!   type TEXT                   type TEXT into whatever has egui focus
-//!   key CHORD                   press and release a key, e.g. `down`, `enter`, `ctrl+p`, `ctrl+comma`
-//!   click X Y | right-click X Y click at a point, in points from the window's top-left
-//!   state                       reply at once, without waiting to settle
-//!   record-shortcut SHORTCUT    end a recording of the launch shortcut as the keyboard
-//!                               hook would, with SHORTCUT ("Win", "Ctrl+Shift+K") or
-//!                               `cancel` (Esc); test mode has no keyboard hook
-//!
-//! Reply: `ok` or `error: ...`, then `key=value` fields describing the state.
+//! One command per line (see `parse`). Each gets one reply line, sent only once the
+//! launcher has settled (files searched, icons loaded, window resized) and that frame is
+//! on screen: `ok` or `error: ...`, then `key=value` fields describing the state.
 
 use crate::shortcut::{RecordingOutcome, Shortcut};
-use eframe::egui::{self, Key, Modifiers, PointerButton, pos2};
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     path::Path,
+    str::FromStr,
     sync::mpsc::{self, Receiver, Sender},
     time::Duration,
 };
@@ -36,7 +24,7 @@ pub enum Command {
     Hide,
     Query(String),
     /// egui input events to feed in on the next frame.
-    Input(Vec<egui::Event>),
+    Input(Vec<Event>),
     State,
     /// Where a click at this point (window pixels) lands, as `dismiss` sees it.
     ClickTarget { x: i32, y: i32 },
@@ -90,74 +78,54 @@ fn serve(stream: TcpStream, commands: &Sender<Command>, replies: &Receiver<Strin
 }
 
 fn parse(line: &str) -> Result<Command, String> {
+    use PointerButton::{Primary, Secondary};
     let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
-    match word {
-        "show" => Ok(Command::Show),
-        "hide" => Ok(Command::Hide),
-        "state" => Ok(Command::State),
-        "query" => Ok(Command::Query(rest.to_string())),
-        "record-shortcut" => match rest.trim() {
-            "cancel" => Ok(Command::EndShortcutRecording(RecordingOutcome::Cancelled)),
-            text => Shortcut::try_from(text.to_string()).map(|s| Command::EndShortcutRecording(RecordingOutcome::Recorded(s))),
-        },
-        "type" => Ok(Command::Input(vec![egui::Event::Text(rest.to_string())])),
-        "key" => key_events(rest).map(Command::Input),
-        "click" | "right-click" => {
-            let button = if word == "click" { PointerButton::Primary } else { PointerButton::Secondary };
-            let mut numbers = rest.split_whitespace().map(str::parse::<f32>);
-            match (numbers.next(), numbers.next()) {
-                (Some(Ok(x)), Some(Ok(y))) => Ok(Command::Input(click_events(pos2(x, y), button))),
-                _ => Err(format!("{word} needs X Y in points")),
-            }
-        }
-        "press" | "release" => {
-            let pressed = word == "press";
-            let mut numbers = rest.split_whitespace().map(str::parse::<f32>);
-            match (numbers.next(), numbers.next()) {
-                (Some(Ok(x)), Some(Ok(y))) => {
-                    let pos = pos2(x, y);
-                    let button = egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-                    Ok(Command::Input(vec![egui::Event::PointerMoved(pos), button]))
-                }
-                _ => Err(format!("{word} needs X Y in points")),
-            }
-        }
-        "move" => {
-            let mut numbers = rest.split_whitespace().map(str::parse::<f32>);
-            match (numbers.next(), numbers.next()) {
-                (Some(Ok(x)), Some(Ok(y))) => Ok(Command::Input(vec![egui::Event::PointerMoved(pos2(x, y))])),
-                _ => Err("move needs X Y in points".to_string()),
-            }
-        }
+    let point = || numbers(rest).map(|[x, y]| pos2(x, y)).ok_or_else(|| format!("{word} needs X Y in points"));
+    Ok(match word {
+        "show" => Command::Show,
+        "hide" => Command::Hide,
+        "state" => Command::State,
+        "query" => Command::Query(rest.to_string()),
+        "record-shortcut" => Command::EndShortcutRecording(match rest.trim() {
+            "cancel" => RecordingOutcome::Cancelled,
+            text => RecordingOutcome::Recorded(Shortcut::try_from(text.to_string())?),
+        }),
+        "type" => Command::Input(vec![Event::Text(rest.to_string())]),
+        "key" => Command::Input(key_events(rest)?),
+        "click" => Command::Input(pointer_events(point()?, Primary, &[true, false])),
+        "right-click" => Command::Input(pointer_events(point()?, Secondary, &[true, false])),
+        "press" => Command::Input(pointer_events(point()?, Primary, &[true])),
+        "release" => Command::Input(pointer_events(point()?, Primary, &[false])),
+        "move" => Command::Input(vec![Event::PointerMoved(point()?)]),
         "scroll" => {
-            let mut numbers = rest.split_whitespace().map(str::parse::<f32>);
-            match (numbers.next(), numbers.next(), numbers.next()) {
-                (Some(Ok(x)), Some(Ok(y)), Some(Ok(down))) => Ok(Command::Input(vec![
-                    egui::Event::PointerMoved(pos2(x, y)),
-                    egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        // The content moves up as the page scrolls down.
-                        delta: egui::vec2(0.0, -down),
-                        phase: egui::TouchPhase::Move,
-                        source: egui::MouseWheelSource::Wheel,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ])),
-                _ => Err("scroll needs X Y in points and how far down, in points".to_string()),
-            }
+            let [x, y, down] = numbers(rest).ok_or("scroll needs X Y in points and how far down, in points")?;
+            Command::Input(vec![
+                Event::PointerMoved(pos2(x, y)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    // The content moves up as the page scrolls down.
+                    delta: egui::vec2(0.0, -down),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ])
         }
         "click-target" => {
-            let mut numbers = rest.split_whitespace().map(str::parse::<i32>);
-            match (numbers.next(), numbers.next()) {
-                (Some(Ok(x)), Some(Ok(y))) => Ok(Command::ClickTarget { x, y }),
-                _ => Err("click-target needs X Y in window pixels".to_string()),
-            }
+            let [x, y] = numbers(rest).ok_or("click-target needs X Y in window pixels")?;
+            Command::ClickTarget { x, y }
         }
-        _ => Err(format!("unknown command {word:?}")),
-    }
+        _ => return Err(format!("unknown command {word:?}")),
+    })
 }
 
-fn key_events(chord: &str) -> Result<Vec<egui::Event>, String> {
+/// The first `N` words of `text` as numbers.
+fn numbers<T: FromStr, const N: usize>(text: &str) -> Option<[T; N]> {
+    let numbers: Vec<T> = text.split_whitespace().take(N).map(|word| word.parse().ok()).collect::<Option<_>>()?;
+    numbers.try_into().ok()
+}
+
+fn key_events(chord: &str) -> Result<Vec<Event>, String> {
     let mut modifiers = Modifiers::NONE;
     let mut key = None;
     for part in chord.split('+') {
@@ -171,7 +139,7 @@ fn key_events(chord: &str) -> Result<Vec<egui::Event>, String> {
         }
     }
     let key = key.ok_or("no key in chord")?;
-    let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
     Ok(vec![event(true), event(false)])
 }
 
@@ -181,7 +149,8 @@ fn capitalised(name: &str) -> String {
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-fn click_events(position: egui::Pos2, button: PointerButton) -> Vec<egui::Event> {
-    let press = |pressed| egui::Event::PointerButton { pos: position, button, pressed, modifiers: Modifiers::NONE };
-    vec![egui::Event::PointerMoved(position), press(true), press(false)]
+/// The pointer moving to `position`, then `button` pressed or released in turn.
+fn pointer_events(position: Pos2, button: PointerButton, presses: &[bool]) -> Vec<Event> {
+    let button_events = presses.iter().map(|&pressed| Event::PointerButton { pos: position, button, pressed, modifiers: Modifiers::NONE });
+    std::iter::once(Event::PointerMoved(position)).chain(button_events).collect()
 }
