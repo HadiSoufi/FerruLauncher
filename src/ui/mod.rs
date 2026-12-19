@@ -17,7 +17,7 @@ use crate::{
     api_key,
     config::{self, AnswerPosition, Backdrop, Config, LaunchHistory, LaunchTarget},
     file_search::{FileSearch, SearchOutcome},
-    glass::{Glass, GlassShape, Tint},
+    glass::{Glass, Tint},
     hotkey,
     icons::IconCache,
     shell::{self, InstalledApp},
@@ -502,16 +502,8 @@ impl LauncherApp {
         let shapes: Vec<window::RoundedRect> = self.glass_shapes.iter().map(|(rect, radius)| to_pixels(*rect, *radius)).collect();
         if let Some(glass) = &mut self.glass {
             let wants_glass = self.config.appearance.backdrop == Backdrop::Glass;
-            let glass_shapes: Vec<GlassShape> = if wants_glass {
-                shapes
-                    .iter()
-                    .map(|s| GlassShape { x: s.x, y: s.y, width: s.width, height: s.height, corner_radius: s.corner_radius })
-                    .collect()
-            } else {
-                Vec::new()
-            };
             let [r, g, b, a] = self.palette.tint.to_srgba_unmultiplied();
-            glass.set_shapes(&glass_shapes, Tint { r, g, b, a });
+            glass.set_shapes(if wants_glass { &shapes } else { &[] }, Tint { r, g, b, a });
         }
 
         // A new region takes effect a frame after what egui drew with it, so while shapes

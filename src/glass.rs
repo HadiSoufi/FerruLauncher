@@ -32,8 +32,6 @@ use windows::{
 };
 use windows_numerics::{Vector2, Vector3};
 
-pub use crate::window::RoundedRect as GlassShape;
-
 /// The tint laid over the blur, as straight (not premultiplied) RGBA.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Tint {

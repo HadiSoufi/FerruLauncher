@@ -675,13 +675,12 @@ fn lay_out_answer(app: &LauncherApp, ui: &Ui, width: f32, frame: AnswerFrame) ->
     let settled_height = (ANSWER_LABEL_HEIGHT + text.size().y + 2.0 * padding.y).clamp(frame.min_height(), ANSWER_MAX_HEIGHT);
     let ctx = ui.ctx();
     let id = Id::unique("answer card").with(card.request_id);
-    let height = match frame {
-        AnswerFrame::Glass => motion::ease_from(ctx, id.with("height"), frame.min_height(), settled_height, motion::NORMAL),
-        AnswerFrame::InPanel => settled_height,
-    };
-    let next_height = match frame {
-        AnswerFrame::Glass => motion::next_frame(ctx, id.with("height")).unwrap_or(height),
-        AnswerFrame::InPanel => settled_height,
+    let (height, next_height) = match frame {
+        AnswerFrame::Glass => {
+            let height = motion::ease_from(ctx, id.with("height"), frame.min_height(), settled_height, motion::NORMAL);
+            (height, motion::next_frame(ctx, id.with("height")).unwrap_or(height))
+        }
+        AnswerFrame::InPanel => (settled_height, settled_height),
     };
     let opacity = motion::ease_from(ctx, id.with("opacity"), 0.0, 1.0, motion::NORMAL);
     Some(AnswerLayout { frame, text, colour, height, next_height, settled_height, opacity })

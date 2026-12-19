@@ -189,14 +189,6 @@ pub fn take_key_without_focus() -> bool {
     KEY_WITHOUT_FOCUS.swap(false, Ordering::Relaxed)
 }
 
-/// No-op left for ui/mod.rs; delete with its call.
-pub fn take_frame_messages() -> Option<String> {
-    None
-}
-
-/// No-op left for ui/mod.rs; delete with its call.
-pub fn report_frame_messages_again() {}
-
 /// Gives the window keyboard focus if it lacks it; returns whether it had to. A window in
 /// front without focus gets every key as a system key, and DefWindowProc answers a system
 /// character typed without Alt with a beep.
