@@ -841,6 +841,11 @@ impl LauncherApp {
             ctx.request_repaint();
             return;
         }
+        // Taking focus while a Windows key is down lets Windows open Start when it comes up.
+        if window::windows_key_is_down() {
+            ctx.request_repaint_after(FOCUS_RETRY_INTERVAL);
+            return;
+        }
         let since_last = focus.last.elapsed();
         if focus.count > 0 && since_last < FOCUS_RETRY_INTERVAL {
             ctx.request_repaint_after(FOCUS_RETRY_INTERVAL - since_last);

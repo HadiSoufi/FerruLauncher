@@ -4,6 +4,7 @@
 
 use crate::{
     event_log,
+    window,
     signal::{self, HideReason, MessageThread},
     ui::FOCUS_ATTEMPT_WINDOW,
 };
@@ -13,7 +14,6 @@ use windows::Win32::{
     System::SystemInformation::GetTickCount64,
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN},
         WindowsAndMessaging::{
             CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetForegroundWindow,
             GetMessageW, HC_ACTION, HHOOK, KillTimer, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, SetTimer,
@@ -78,11 +78,6 @@ unsafe extern "system" fn foreground_changed(
     }
 }
 
-fn windows_key_is_down() -> bool {
-    // The high bit (a negative value) means the key is down now.
-    unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 }
-}
-
 /// What the launcher does about a window coming to the front.
 #[derive(Debug, PartialEq, Eq)]
 enum FrontResponse {
@@ -114,7 +109,7 @@ fn respond_to_front(front: HWND, windows_key_down: bool) -> FrontResponse {
 }
 
 fn front_window_changed(front: HWND) {
-    match respond_to_front(front, windows_key_is_down()) {
+    match respond_to_front(front, window::windows_key_is_down()) {
         FrontResponse::Stay => {}
         FrontResponse::Hide => signal::request_hide(HideReason::OtherWindowInFront { window: front.0 as isize }),
         FrontResponse::IgnoreWhileWindowsKeyDown => event_log::write(format_args!(

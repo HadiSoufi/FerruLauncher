@@ -27,7 +27,9 @@ use windows::{
         },
         UI::{
             Controls::MARGINS,
-            Input::KeyboardAndMouse::{GetFocus, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, SetFocus, VK_MENU},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, GetFocus, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, SetFocus, VK_LWIN, VK_MENU, VK_RWIN,
+            },
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
                 BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
@@ -460,6 +462,12 @@ pub fn take_focus(hwnd: HWND, allow_alt: bool) -> FocusResult {
         }
         if GetForegroundWindow() == hwnd { FocusResult::TookWithAltHeld } else { FocusResult::Refused }
     }
+}
+
+/// Whether either Windows key is down now.
+pub fn windows_key_is_down() -> bool {
+    // The high bit (a negative value) means the key is down now.
+    unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 }
 }
 
 /// The colour egui clears the window to, so the backdrop shows through.
