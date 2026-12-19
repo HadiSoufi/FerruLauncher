@@ -1,6 +1,7 @@
 //! The launcher window: its state, showing and hiding, and carrying out what the views
 //! ask for. Drawing lives in the `*_view` modules.
 
+pub mod ask_key;
 mod chat_view;
 pub mod motion;
 mod search;
@@ -121,7 +122,7 @@ pub enum Action {
     OpenSettings,
     BackToSearch,
     Hide,
-    /// Asks Claude about the query (Tab).
+    /// Asks about the query (the Ask AI hotkey).
     Ask,
     CopyAnswer,
     CopyText(String),
@@ -228,7 +229,7 @@ pub struct LauncherApp {
     answered: HashMap<String, AnswerCard>,
     query_changed_at: Instant,
     /// The last question found no credential, so questions are not asked by themselves
-    /// until a key is saved. Tab still asks, and shows what is missing.
+    /// until a key is saved. The Ask AI hotkey still asks, and shows what is missing.
     no_key_found: bool,
     /// Whether a key is saved in Credential Manager; read on showing and after changes.
     /// The answer providers with a key saved in Credential Manager.
@@ -241,6 +242,10 @@ pub struct LauncherApp {
     pub recording_shortcut: bool,
     /// Why the last shortcut recorded was not used.
     pub recorded_shortcut_problem: Option<&'static str>,
+    /// Recording the Ask AI hotkey from the next key pressed in settings.
+    pub recording_ask_key: bool,
+    /// Why the key last pressed while recording the Ask AI hotkey cannot ask.
+    pub ask_key_problem: Option<&'static str>,
     /// Pixels to move the window right at the start of the next frame: left by half the
     /// width it gained, so it stays centred where it was.
     window_shift_right: Option<i32>,
@@ -318,6 +323,8 @@ impl LauncherApp {
             recording_shortcut: false,
             dragged_pin: None,
             recorded_shortcut_problem: None,
+            recording_ask_key: false,
+            ask_key_problem: None,
             window_shift_right: None,
             settings_scroll: 0.0,
             settings_scrolling: false,
@@ -424,6 +431,8 @@ impl LauncherApp {
         dismiss::stop_watching();
         self.stop_recording_shortcut();
         self.recorded_shortcut_problem = None;
+        self.recording_ask_key = false;
+        self.ask_key_problem = None;
         self.answers.stop();
         self.answer = None;
         if let Some(chat) = &mut self.chat {
@@ -926,6 +935,11 @@ impl eframe::App for LauncherApp {
         self.send_settled_reply(ctx);
         if let Some(source) = signal::take_toggle_request() {
             if self.visible { self.hide(ctx, source.label()) } else { self.show(ctx, source.label()) }
+        }
+        if signal::take_focus_request() && self.visible && self.test_mode.is_none() {
+            let now = Instant::now();
+            self.focus = Some(FocusAttempts { shown_at: now, last: now, count: 0, tried_with_alt: false });
+            ctx.request_repaint();
         }
         self.hide_when_dismissed(ctx);
         if window::take_key_without_focus() {

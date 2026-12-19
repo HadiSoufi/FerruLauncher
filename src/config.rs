@@ -171,9 +171,11 @@ impl Default for Behaviour {
 #[serde(default)]
 pub struct Answers {
     pub enabled: bool,
-    /// Ask by itself once typing pauses on a query that looks like a question; Tab
-    /// asks about any query either way.
+    /// Ask by itself once typing pauses on a query that looks like a question;
+    /// `ask_with` asks about any query either way.
     pub ask_automatically: bool,
+    /// The key that asks about the typed query, such as "Tab" or "Ctrl+Space".
+    pub ask_with: String,
     pub position: AnswerPosition,
     #[serde(flatten)]
     pub source: answers::Source,
@@ -181,7 +183,13 @@ pub struct Answers {
 
 impl Default for Answers {
     fn default() -> Self {
-        Self { enabled: true, ask_automatically: true, position: AnswerPosition::AboveSearch, source: answers::Source::default() }
+        Self {
+            enabled: true,
+            ask_automatically: true,
+            ask_with: crate::ui::ask_key::DEFAULT.into(),
+            position: AnswerPosition::AboveSearch,
+            source: answers::Source::default(),
+        }
     }
 }
 

@@ -208,7 +208,7 @@ impl LauncherApp {
         format!(
             "visible={} view={view} query={:?} results={} pinned={} selected={} active_shape={} file_search={file_search} \
              files_from={files_from} everything_problem={:?} result_rows={:?} answer={answer} chat={chat} \
-             waiting_for={:?} launch_with={} recording_shortcut={} shortcut_problem={:?} pin_search={:?} pin_search_results={} \
+             waiting_for={:?} launch_with={} ask_with={:?} recording_ask_key={} recording_shortcut={} shortcut_problem={:?} pin_search={:?} pin_search_results={} \
              pin_search_rows={:?} pin_search_selected={} pinned_names={:?} dragged_pin={dragged_pin} \
              theme={} brightness_behind={behind} tint_opacity={:.2} \
              window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
@@ -222,6 +222,8 @@ impl LauncherApp {
             rows_of(&self.search.results),
             self.waiting_for,
             self.config.hotkeys.launch_with,
+            self.config.answers.ask_with,
+            if self.recording_ask_key { "yes" } else { "no" },
             if self.recording_shortcut { "yes" } else { "no" },
             self.recorded_shortcut_problem.unwrap_or("none"),
             self.pin_search.text,

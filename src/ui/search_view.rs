@@ -9,6 +9,7 @@ use super::{
     theme::{Palette, glyph},
     widgets,
 };
+use super::ask_key::AskKey;
 use crate::{
     answers::AnswerEnd,
     config::{AnswerPosition, LaunchTarget},
@@ -158,11 +159,12 @@ struct Keys {
 }
 
 impl Keys {
-    fn take(ctx: &egui::Context, query_empty: bool) -> Self {
+    fn take(ctx: &egui::Context, query_empty: bool, ask_with: AskKey) -> Self {
         ctx.input_mut(|i| {
             let mut take = |modifiers, key| i.consume_key(modifiers, key);
-            // Tab asks Claude about a typed query, and moves between pinned tiles otherwise.
-            let ask = !query_empty && take(Modifiers::NONE, Key::Tab);
+            // The Ask AI hotkey asks about a typed query; Tab moves between pinned tiles
+            // while there is none.
+            let ask = !query_empty && take(ask_with.modifiers, ask_with.key);
             let next = take(Modifiers::NONE, Key::ArrowDown)
                 || (query_empty && (take(Modifiers::NONE, Key::Tab) || take(Modifiers::NONE, Key::ArrowRight)));
             let previous = take(Modifiers::NONE, Key::ArrowUp)
@@ -186,7 +188,7 @@ impl Keys {
 fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let query_empty = app.search.is_empty();
     let item_count = if query_empty { app.config.pinned.len() } else { app.search.results.len() };
-    let keys = Keys::take(ctx, query_empty);
+    let keys = Keys::take(ctx, query_empty, AskKey::from_name(&app.config.answers.ask_with));
     if keys.ask {
         actions.push(Action::Ask);
     }

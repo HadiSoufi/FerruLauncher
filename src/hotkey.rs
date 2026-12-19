@@ -13,7 +13,7 @@ use std::{
     cell::{Cell, RefCell},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -21,7 +21,7 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{
         Shutdown::LockWorkStation,
-        SystemInformation::GetTickCount,
+        SystemInformation::{GetTickCount, GetTickCount64},
         Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
     },
     UI::{
@@ -64,6 +64,8 @@ static KEEP_START_CLOSED: AtomicBool = AtomicBool::new(false);
 /// A Windows key is physically down, as the hook saw it. GetAsyncKeyState misses a press
 /// the hook swallowed.
 static WINDOWS_KEY_HELD: AtomicBool = AtomicBool::new(false);
+/// GetTickCount64 when a held-back Win was last passed on to Windows with another key.
+static PASSED_ON_AT_TICK: AtomicU64 = AtomicU64::new(0);
 /// Windows refused the combination: another program, or Windows itself, has it.
 static REGISTRATION_FAILED: AtomicBool = AtomicBool::new(false);
 static HOTKEY_THREAD: MessageThread = MessageThread::new();
@@ -145,6 +147,7 @@ fn hold_back_windows_key(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         return true;
     }
     WIN_PRESS.set(WinPress::PassedOn);
+    PASSED_ON_AT_TICK.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
     event_log::write(format_args!("Win+{} passed on to Windows", shortcut::key_name(vk)));
     let extended = if info.flags.0 & LLKHF_EXTENDED.0 != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
     send_keys([(windows_key, KEYEVENTF_EXTENDEDKEY), (vk, extended)]);
@@ -218,6 +221,17 @@ fn watch_for_tap(vk: u16, down: bool, held_back: bool) -> Option<LRESULT> {
     })
 }
 
+/// Whether Start is kept closed: the hook holds every Win press back from Windows.
+pub fn keeps_start_closed() -> bool {
+    KEEP_START_CLOSED.load(Ordering::Relaxed)
+}
+
+/// Whether a held-back Win has been passed on to Windows, with another key, since `tick`
+/// (GetTickCount64).
+pub fn windows_key_passed_on_since(tick: u64) -> bool {
+    PASSED_ON_AT_TICK.load(Ordering::Relaxed) >= tick
+}
+
 /// Whether the hook has seen a Windows key go down and not yet come up.
 pub fn windows_key_held() -> bool {
     WINDOWS_KEY_HELD.load(Ordering::Relaxed)
@@ -233,6 +247,24 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     answer
 }
 
+/// Logs a key event in the second after the launcher shows, and any Windows key event
+/// that a program sent rather than the keyboard, to find what opens Start while the hook
+/// holds Win back. Character keys are logged without saying which.
+fn log_key_near_showing(vk: u16, down: bool, injected: bool) {
+    const NEAR_SHOWING_MS: u64 = 1000;
+    let windows_key = Modifier::of_key(vk) == Some(Modifier::Win);
+    let since_shown = dismiss::ms_since_shown().filter(|ms| *ms <= NEAR_SHOWING_MS);
+    if windows_key && !injected || !(since_shown.is_some() || windows_key && injected) {
+        return;
+    }
+    let is_character = matches!(vk, 0x30..=0x5A | 0xBA..=0xC0 | 0xDB..=0xDF | 0x60..=0x6F | 0x20);
+    let key = if is_character { "a character key".to_string() } else { shortcut::key_name(vk) };
+    let what = if down { "down" } else { "up" };
+    let source = if injected { "sent by a program" } else { "from the keyboard" };
+    let when = since_shown.map(|ms| format!(", {ms} ms after showing")).unwrap_or_default();
+    event_log::write(format_args!("{key} {what}, {source}{when}"));
+}
+
 unsafe fn answer_key_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
@@ -242,6 +274,9 @@ unsafe fn answer_key_event(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             WM_KEYUP | WM_SYSKEYUP => Some(false),
             _ => None,
         };
+        if let Some(down) = down {
+            log_key_near_showing(info.vkCode as u16, down, injected);
+        }
         if let (false, Some(down)) = (injected, down) {
             let vk = info.vkCode as u16;
             let windows_key = Modifier::of_key(vk) == Some(Modifier::Win);

@@ -8,6 +8,7 @@ use super::{
     theme::glyph,
     widgets::{self, PAGE_HEADER_HEIGHT, PAGE_HEIGHT, PAGE_PADDING, button, icon_button, segmented, slider, toggle},
 };
+use super::ask_key::AskKey;
 use crate::{
     answers::Provider,
     config::{AnswerPosition, Backdrop, LaunchTarget},
@@ -85,6 +86,9 @@ impl Page {
 pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> ViewHeight {
     let ctx = ui.ctx().clone();
     let inner = widgets::page(app, ui);
+    if app.recording_ask_key {
+        record_ask_key(app, &ctx);
+    }
 
     let (escape, previous_page, next_page) = ctx.input_mut(|i| {
         // Ctrl+Shift+Tab first: the Ctrl+Tab pattern also matches with Shift held.
@@ -221,7 +225,7 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     card(ui, p, |rows| {
         rows.row_with_warning("Hotkey", warning.as_deref(), |ui| {
             ui.add_enabled_ui(can_record, |ui| {
-                if shortcut_button(ui, p, shortcut, recording).clicked() {
+                if key_caps_button(ui, p, &shortcut.key_names(), recording).clicked() {
                     actions.push(if recording { Action::StopRecordingShortcut } else { Action::RecordShortcut });
                 }
             });
@@ -351,6 +355,8 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         _ => key_saved || provider.key_in_environment(),
     };
     let key_error = app.api_key_error.clone();
+    let (recording_ask_key, ask_key_problem) = (app.recording_ask_key, app.ask_key_problem);
+    let mut toggle_recording = false;
     let answers = &mut app.config.answers;
     card(ui, p, |rows| {
         rows.row("Show AI answers", |ui| {
@@ -406,6 +412,12 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
     fold(ui, Id::unique("answer behaviour card"), answers.enabled, |ui| {
         card(ui, p, |rows| {
+            rows.row_with_warning("Ask AI hotkey", ask_key_problem, |ui| {
+                let ask_key = AskKey::from_name(&answers.ask_with);
+                if key_caps_button(ui, p, &ask_key.key_names(), recording_ask_key).clicked() {
+                    toggle_recording = true;
+                }
+            });
             rows.row("Ask AI as you type", |ui| {
                 toggle(ui, p, &mut answers.ask_automatically);
             });
@@ -420,6 +432,10 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             });
         });
     });
+    if toggle_recording {
+        app.recording_ask_key = !recording_ask_key;
+        app.ask_key_problem = None;
+    }
 }
 
 const FIELD_WIDTH: f32 = 230.0;
@@ -837,19 +853,50 @@ impl Rows<'_> {
 
 /// The launch shortcut as key caps, in a button that records a new one; while
 /// recording it asks for the shortcut instead.
-fn shortcut_button(ui: &mut Ui, p: theme::Palette, shortcut: Shortcut, recording: bool) -> egui::Response {
+/// Takes the first key pressed as the Ask AI hotkey; Escape stops recording, and a key
+/// that cannot ask leaves recording on with the reason.
+fn record_ask_key(app: &mut LauncherApp, ctx: &egui::Context) {
+    let pressed = ctx.input_mut(|i| {
+        let pressed = i.events.iter().find_map(|event| match event {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+            _ => None,
+        });
+        if pressed.is_some() {
+            i.events.retain(|event| !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_)));
+        }
+        pressed
+    });
+    let Some((key, modifiers)) = pressed else { return };
+    if key == egui::Key::Escape && modifiers.is_none() {
+        app.recording_ask_key = false;
+        app.ask_key_problem = None;
+        return;
+    }
+    match AskKey::from_press(key, modifiers) {
+        Ok(ask_key) => {
+            app.config.answers.ask_with = ask_key.name();
+            app.recording_ask_key = false;
+            app.ask_key_problem = None;
+        }
+        Err(problem) => app.ask_key_problem = Some(problem),
+    }
+}
+
+/// Keys as key caps, in a button that records new ones; while recording it asks for them
+/// instead.
+fn key_caps_button(ui: &mut Ui, p: theme::Palette, key_names: &[String], recording: bool) -> egui::Response {
     const CAP_HEIGHT: f32 = 24.0;
     const CAP_PADDING: f32 = 8.0;
     const CAP_GAP: f32 = 4.0;
     const AROUND_CAPS: f32 = 3.0;
-    let labels = if recording { vec!["Press a shortcut…".to_string()] } else { shortcut.key_names() };
+    let labels = if recording { vec!["Press a shortcut…".to_string()] } else { key_names.to_vec() };
     let galleys: Vec<_> = labels.iter().map(|label| ui.painter().layout_no_wrap(label.clone(), theme::text(13.0), p.text)).collect();
     let caps_width =
         galleys.iter().map(|g| g.size().x + 2.0 * CAP_PADDING).sum::<f32>() + CAP_GAP * galleys.len().saturating_sub(1) as f32;
     let size = vec2(caps_width + 2.0 * AROUND_CAPS, CAP_HEIGHT + 2.0 * AROUND_CAPS);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
-    let description = if recording { "Press a shortcut".to_string() } else { format!("Hotkey {shortcut}") };
+    let description = if recording { "Press a shortcut".to_string() } else { format!("Hotkey {}", key_names.join("+")) };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &description));
     let painter = ui.painter();
     let radius = CornerRadius::same(8);

@@ -203,6 +203,14 @@ pub fn spawn(launcher: HWND, glass: Option<HWND>) {
                                     event_log::describe_window(front)
                                 ));
                                 last_front = front;
+                                if after == "showing"
+                                    && crate::hotkey::keeps_start_closed()
+                                    && !crate::hotkey::windows_key_passed_on_since(since)
+                                    && is_start(front)
+                                {
+                                    event_log::write("Start came to the front though Windows saw no Windows key; taking the front back");
+                                    signal::request_focus();
+                                }
                             }
                         }
                     }
@@ -234,6 +242,18 @@ pub fn stop_watching() {
 /// released without being a tap.
 pub fn recheck_front_window() {
     WATCH_THREAD.post(RECHECK_FRONT_WINDOW_MESSAGE);
+}
+
+/// Start, or Search, which hosts Start on newer Windows 11.
+fn is_start(hwnd: HWND) -> bool {
+    matches!(event_log::program_of(hwnd).as_str(), "SearchHost.exe" | "StartMenuExperienceHost.exe")
+}
+
+/// Milliseconds since the launcher was shown, while it is shown.
+pub fn ms_since_shown() -> Option<u64> {
+    SHOWING
+        .load(Ordering::Relaxed)
+        .then(|| unsafe { GetTickCount64() }.saturating_sub(SHOWN_AT_TICK.load(Ordering::Relaxed)))
 }
 
 #[cfg(test)]
