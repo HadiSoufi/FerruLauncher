@@ -5,10 +5,7 @@ use crate::config::LaunchTarget;
 use windows::{
     Win32::{
         Foundation::{PROPERTYKEY, SIZE},
-        Graphics::Gdi::{
-            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS,
-            DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
-        },
+        Graphics::Gdi::{BITMAP, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ},
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree},
             Registry::{
@@ -28,7 +25,7 @@ use windows::{
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{HSTRING, Interface, PCWSTR},
+    core::{HSTRING, Interface, PCWSTR, PWSTR, w},
 };
 
 /// One entry of the Applications folder.
@@ -50,13 +47,17 @@ pub fn init_com_for_this_thread() {
     }
 }
 
-fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
+/// The text of a string the Shell allocated, which this frees.
+fn take_co_string(text: PWSTR) -> Option<String> {
     unsafe {
-        let pwstr = item.GetDisplayName(kind).ok()?;
-        let text = pwstr.to_string().ok();
-        CoTaskMemFree(Some(pwstr.0 as *const _));
-        text
+        let string = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as *const _));
+        string
     }
+}
+
+fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
+    take_co_string(unsafe { item.GetDisplayName(kind) }.ok()?)
 }
 
 /// The property named `name` (such as "System.Link.TargetParsingPath").
@@ -66,27 +67,18 @@ fn property_key(name: &str) -> Option<PROPERTYKEY> {
 }
 
 fn string_property(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
-    unsafe {
-        let pwstr = item.GetString(key).ok()?;
-        let text = pwstr.to_string().ok();
-        CoTaskMemFree(Some(pwstr.0 as *const _));
-        text.filter(|t| !t.is_empty())
-    }
+    take_co_string(unsafe { item.GetString(key) }.ok()?).filter(|text| !text.is_empty())
 }
 
 fn is_listed_as_app(name: &str, parsing_name: &str) -> bool {
-    let parsing_lower = parsing_name.to_lowercase();
-    let name_lower = name.to_lowercase();
-    !name_lower.starts_with("uninstall")
-        && !NON_APP_EXTENSIONS.iter().any(|ext| parsing_lower.ends_with(ext))
+    let parsing_name = parsing_name.to_lowercase();
+    !name.to_lowercase().starts_with("uninstall") && !NON_APP_EXTENSIONS.iter().any(|ext| parsing_name.ends_with(ext))
 }
 
 /// Every app in the Applications folder: Store apps and Start menu shortcuts alike.
 /// Call from a thread that has COM initialised.
 pub fn list_installed_apps() -> Vec<InstalledApp> {
     let mut apps = Vec::new();
-    // A desktop app's entry is a shortcut, which names the program it starts; a Store
-    // app's entry names its package folder.
     let location_keys: Vec<PROPERTYKEY> =
         ["System.Link.TargetParsingPath", "System.AppUserModel.PackageInstallPath"].into_iter().filter_map(property_key).collect();
     unsafe {
@@ -134,9 +126,7 @@ pub struct IconPixels {
 
 /// The item's icon at about `size` pixels. Call from a thread that has COM initialised.
 pub fn load_icon(target: &LaunchTarget, size: i32) -> Option<IconPixels> {
-    // A Steam game's icon is a picture file, so it is the file's thumbnail. For other
-    // items only the icon is asked for: thumbnails of images and videos can take much
-    // longer to make.
+    // A Steam game's icon is a picture's thumbnail; other items ask for the icon alone, as thumbnails can be slow.
     let (path, kind) = match target {
         LaunchTarget::SteamGame { app_id } => (crate::steam::icon_file(*app_id)?.to_string_lossy().to_string(), SIIGBF_THUMBNAILONLY),
         _ => (target.shell_path(), SIIGBF_ICONONLY),
@@ -158,18 +148,7 @@ unsafe fn bitmap_to_rgba(bitmap: HBITMAP) -> Option<IconPixels> {
             return None;
         }
         let (width, height) = (info.bmWidth as usize, info.bmHeight as usize);
-        let mut header = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width as i32,
-                biHeight: -(height as i32), // negative: rows top to bottom
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut header = crate::window::top_down_bitmap_info(info.bmWidth, info.bmHeight);
         let mut bgra = vec![0u8; width * height * 4];
         let dc = CreateCompatibleDC(None);
         let rows = GetDIBits(dc, bitmap, 0, height as u32, Some(bgra.as_mut_ptr() as *mut _), &mut header, DIB_RGB_COLORS);
@@ -221,29 +200,24 @@ pub fn reveal_in_explorer(target: &LaunchTarget) -> bool {
     }
 }
 
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE_NAME: &str = "Launcher";
-
 /// Adds or removes this executable from the current user's Run key.
 pub fn set_start_with_windows(enabled: bool) {
+    const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    const RUN_VALUE_NAME: PCWSTR = w!("Launcher");
     unsafe {
         let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(RUN_KEY), None, KEY_SET_VALUE, &mut key).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_SET_VALUE, &mut key).is_err() {
             return;
         }
-        let value_name = HSTRING::from(RUN_VALUE_NAME);
         if enabled {
             if let Ok(exe) = std::env::current_exe() {
-                let command = format!("\"{}\"", exe.display());
-                let data: Vec<u8> = command
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .flat_map(u16::to_le_bytes)
-                    .collect();
-                let _ = RegSetValueExW(key, &value_name, None, REG_SZ, Some(&data));
+                let command = HSTRING::from(format!("\"{}\"", exe.display()));
+                // REG_SZ data is the string's UTF-16 bytes with its terminating null.
+                let data = std::slice::from_raw_parts(command.as_ptr().cast::<u8>(), (command.len() + 1) * 2);
+                let _ = RegSetValueExW(key, RUN_VALUE_NAME, None, REG_SZ, Some(data));
             }
         } else {
-            let _ = RegDeleteValueW(key, &value_name);
+            let _ = RegDeleteValueW(key, RUN_VALUE_NAME);
         }
         let _ = RegCloseKey(key);
     }

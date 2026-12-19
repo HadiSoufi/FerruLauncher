@@ -3,6 +3,7 @@
 
 use crate::file_search::FileHit;
 use std::{ffi::c_void, path::PathBuf};
+use windows::core::HSTRING;
 
 /// Everything's property ids, as returned by Everything3_FindPropertyW on 1.5.
 mod property {
@@ -49,10 +50,6 @@ struct Sdk {
     is_folder: IsFolderResult,
     destroy_result_list: DestroyResultList,
     inc_run_count: IncRunCountFromFilenameW,
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn sdk_dll_path() -> PathBuf {
@@ -129,7 +126,7 @@ impl Everything {
             unsafe { (self.sdk.destroy_client)(c.client) };
             self.connection = None;
         }
-        let name = wide(instance);
+        let name = HSTRING::from(instance);
         let name_ptr = if instance.is_empty() { std::ptr::null() } else { name.as_ptr() };
         let client = unsafe { (self.sdk.connect)(name_ptr) };
         if client.is_null() {
@@ -157,8 +154,8 @@ impl Everything {
             if state.is_null() {
                 return None;
             }
-            let text_w = wide(text);
-            (sdk.set_search_text)(state, text_w.as_ptr());
+            let text = HSTRING::from(text);
+            (sdk.set_search_text)(state, text.as_ptr());
             // Most opened first, then most recently modified.
             (sdk.add_search_sort)(state, property::RUN_COUNT, 0);
             (sdk.add_search_sort)(state, property::DATE_MODIFIED, 0);
@@ -203,10 +200,6 @@ impl Everything {
         let exclusions: String =
             excluded_paths.iter().filter(|p| !p.trim().is_empty()).map(|p| format!(" !\"{}\"", p.trim())).collect();
         let text = text.trim();
-
-        // Plain words: also ask for names that start with the query, so the best name
-        // matches are found even when the general search has many more results, and for
-        // items with every word somewhere in their path.
         let plain_words = !text.contains(SEARCH_SYNTAX_CHARS);
         let mut queries = vec![(format!("{text}{exclusions}"), GENERAL_LIMIT)];
         if plain_words {
@@ -232,8 +225,7 @@ impl Everything {
     /// Adds one to the file's run count in Everything, which the search sorts by.
     pub fn record_opened(&mut self, path: &str, instance: &str) {
         if let Ok(client) = self.connect(instance) {
-            let path_w = wide(path);
-            unsafe { (self.sdk.inc_run_count)(client, path_w.as_ptr()) };
+            unsafe { (self.sdk.inc_run_count)(client, HSTRING::from(path).as_ptr()) };
         }
     }
 }
