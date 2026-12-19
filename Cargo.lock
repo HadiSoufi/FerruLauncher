@@ -1478,6 +1478,7 @@ dependencies = [
  "eframe",
  "libloading 0.9.1",
  "raw-window-handle",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

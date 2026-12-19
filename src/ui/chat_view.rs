@@ -8,7 +8,7 @@ use super::{
     theme::glyph,
     widgets::{self, PAGE_HEADER_HEIGHT, PAGE_HEIGHT, icon_button},
 };
-use crate::answers::{AnswerEnd, MODEL_NAME, Speaker, Turn};
+use crate::answers::{AnswerEnd, Speaker, Turn};
 use eframe::egui::{self, Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 
 const REPLY_BOX_HEIGHT: f32 = 44.0;
@@ -41,7 +41,7 @@ impl ChatMessage {
 
     /// A reply from Claude that arrived, in full or cut off.
     fn is_reply(&self) -> bool {
-        self.speaker == Speaker::Claude
+        self.speaker == Speaker::Assistant
             && matches!(self.state, AnswerState::Ended(AnswerEnd::Complete | AnswerEnd::CutOff))
             && !self.text.trim().is_empty()
     }
@@ -49,7 +49,7 @@ impl ChatMessage {
 
 impl Chat {
     pub fn from_card(card: &AnswerCard) -> Self {
-        let answer = ChatMessage { speaker: Speaker::Claude, text: card.text.clone(), state: card.state.clone(), request_id: card.request_id };
+        let answer = ChatMessage { speaker: Speaker::Assistant, text: card.text.clone(), state: card.state.clone(), request_id: card.request_id };
         Self { messages: vec![ChatMessage::yours(card.question.clone()), answer], draft: String::new(), focus_draft: true }
     }
 
@@ -58,11 +58,11 @@ impl Chat {
     }
 
     pub fn reply_arriving(&self) -> bool {
-        self.messages.last().is_some_and(|m| m.speaker == Speaker::Claude && !matches!(m.state, AnswerState::Ended(_)))
+        self.messages.last().is_some_and(|m| m.speaker == Speaker::Assistant && !matches!(m.state, AnswerState::Ended(_)))
     }
 
     pub fn message_from_request(&mut self, id: u64) -> Option<&mut ChatMessage> {
-        self.messages.iter_mut().find(|m| m.speaker == Speaker::Claude && m.request_id == id)
+        self.messages.iter_mut().find(|m| m.speaker == Speaker::Assistant && m.request_id == id)
     }
 
     /// Ends a reply still arriving: cut off where it got to, or failed if nothing came.
@@ -86,7 +86,7 @@ impl Chat {
         self.focus_draft = true;
         self.messages.push(ChatMessage::yours(text));
         let request_id = ask(self.conversation());
-        self.messages.push(ChatMessage { speaker: Speaker::Claude, text: String::new(), state: AnswerState::Waiting, request_id });
+        self.messages.push(ChatMessage { speaker: Speaker::Assistant, text: String::new(), state: AnswerState::Waiting, request_id });
     }
 
     /// Every exchange Claude answered, and your last message. An exchange whose reply
@@ -97,10 +97,10 @@ impl Chat {
         for message in &self.messages {
             match message.speaker {
                 Speaker::You => unanswered = Some(message),
-                Speaker::Claude => {
+                Speaker::Assistant => {
                     if let (Some(yours), true) = (unanswered.take(), message.is_reply()) {
                         turns.push(Turn { speaker: Speaker::You, text: yours.text.clone() });
-                        turns.push(Turn { speaker: Speaker::Claude, text: message.text.trim().to_string() });
+                        turns.push(Turn { speaker: Speaker::Assistant, text: message.text.trim().to_string() });
                     }
                 }
             }
@@ -126,7 +126,8 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
     let ctx = ui.ctx().clone();
     let messages_when_opened = app.chat_messages_when_opened;
 
-    if widgets::page_header(ui, p, inner, MODEL_NAME, "Back to search") {
+    let model = app.config.answers.source.model_label().to_string();
+    if widgets::page_header(ui, p, inner, &model, "Back to search") {
         actions.push(Action::BackToSearch);
     }
 
@@ -163,7 +164,7 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
                                 });
                         });
                     }
-                    Speaker::Claude => {
+                    Speaker::Assistant => {
                         let (text, colour) = reply_text(&message.text, &message.state, p);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;

@@ -201,7 +201,7 @@ impl LauncherApp {
         let chat = match self.chat.as_ref().and_then(|c| Some((c.messages.len(), c.messages.last()?))) {
             None => "none".to_string(),
             Some((count, last)) => {
-                let from = if last.speaker == Speaker::You { "you" } else { "claude" };
+                let from = if last.speaker == Speaker::You { "you" } else { "assistant" };
                 format!("messages={count} last_from={from} last_state={} last_text={:?}", state_name(&last.state), last.text)
             }
         };

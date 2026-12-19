@@ -10,7 +10,7 @@ use super::{
     widgets,
 };
 use crate::{
-    answers::{AnswerEnd, MODEL_NAME},
+    answers::AnswerEnd,
     config::{AnswerPosition, LaunchTarget},
     ranking::ResultKind,
 };
@@ -721,7 +721,8 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
     }
 
     let inner = rect.shrink2(answer.frame.padding());
-    ui.painter().text(inner.left_top(), Align2::LEFT_TOP, MODEL_NAME, theme::semibold(11.0), p.text_faint);
+    let model = app.config.answers.source.model_label();
+    ui.painter().text(inner.left_top(), Align2::LEFT_TOP, model, theme::semibold(11.0), p.text_faint);
 
     // Added after the card, so it takes the clicks over it.
     let mut hint_right = inner.right();
@@ -772,7 +773,7 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
     }
 }
 
-/// What a reply from Claude shows as it arrives and once it has ended, and in which
+/// What a reply shows as it arrives and once it has ended, and in which
 /// colour: the text, or why there is none.
 pub fn reply_text(text: &str, state: &AnswerState, p: theme::Palette) -> (String, Color32) {
     let text = text.trim();
@@ -782,10 +783,10 @@ pub fn reply_text(text: &str, state: &AnswerState, p: theme::Palette) -> (String
         AnswerState::Ended(AnswerEnd::Complete) if text.is_empty() => ("No answer came back.".into(), p.text_muted),
         AnswerState::Ended(AnswerEnd::Complete) => (text.into(), p.text),
         AnswerState::Ended(AnswerEnd::CutOff) => (format!("{text}\u{2026}"), p.text),
-        AnswerState::Ended(AnswerEnd::Declined) if text.is_empty() => ("Claude declined to answer this.".into(), p.text_muted),
-        AnswerState::Ended(AnswerEnd::Declined) => (format!("{text}\n(Claude stopped answering this.)"), p.text),
+        AnswerState::Ended(AnswerEnd::Declined) if text.is_empty() => ("The model declined to answer this.".into(), p.text_muted),
+        AnswerState::Ended(AnswerEnd::Declined) => (format!("{text}\n(The model stopped answering this.)"), p.text),
         AnswerState::Ended(AnswerEnd::NoKey) => {
-            ("Add an Anthropic API key in Settings (Ctrl+,) to get answers here.".into(), p.text_muted)
+            ("Add an API key in Settings (Ctrl+,) to get answers here.".into(), p.text_muted)
         }
         AnswerState::Ended(AnswerEnd::Failed(reason)) => (reason.clone(), p.warning),
     }

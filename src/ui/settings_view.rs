@@ -9,6 +9,7 @@ use super::{
     widgets::{self, PAGE_HEADER_HEIGHT, PAGE_HEIGHT, PAGE_PADDING, button, icon_button, segmented, slider, toggle},
 };
 use crate::{
+    answers::Provider,
     config::{AnswerPosition, Backdrop, LaunchTarget},
     hotkey,
     shortcut::{Modifier, Shortcut},
@@ -335,6 +336,8 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
 }
 
 fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    const MODEL_FIELD_WIDTH: f32 = 230.0;
+    const FIELD_HEIGHT: f32 = 28.0;
     let p = app.palette;
     let key_saved = app.api_key_saved;
     let key_error = app.api_key_error.clone();
@@ -358,7 +361,28 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             });
         });
     });
-    fold(ui, Id::unique("api key card"), answers.enabled, |ui| card(ui, p, |rows| {
+    let source = &mut answers.source;
+    fold(ui, Id::unique("answer source card"), answers.enabled, |ui| card(ui, p, |rows| {
+        rows.block("Provider", |ui| {
+            let chosen = source.provider;
+            let options = Provider::ALL.map(|provider| (provider, provider.name()));
+            segmented(ui, p, &mut source.provider, &options, Some(ui.available_width()));
+            if source.provider != chosen {
+                source.model.clear();
+            }
+        });
+        rows.shown_when(source.provider == Provider::Custom, |rows| {
+            rows.block("Server", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut source.server_url).hint_text("http://localhost:11434/v1").desired_width(ui.available_width()));
+            });
+        });
+        rows.row("Model", |ui| {
+            let hint = match source.provider.default_model() {
+                "" => "Model ID",
+                model => model,
+            };
+            ui.add_sized([MODEL_FIELD_WIDTH, FIELD_HEIGHT], egui::TextEdit::singleline(&mut source.model).hint_text(hint));
+        });
         if key_saved {
             rows.row("API key", |ui| {
                 if button(ui, p, "Remove").clicked() {
@@ -367,7 +391,8 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             });
         } else {
             rows.block("API key", |ui| {
-                if let Some(key) = widgets::field_with_button(ui, p, Id::unique("typed api key"), "sk-ant-api…", true, "Save") {
+                let id = Id::unique("typed api key").with(source.provider);
+                if let Some(key) = widgets::field_with_button(ui, p, id, source.provider.key_hint(), true, "Save") {
                     actions.push(Action::SaveApiKey(key));
                 }
                 if let Some(reason) = &key_error {

@@ -1,6 +1,9 @@
 //! Settings and launch history, stored as files in %APPDATA%\Launcher.
 
-use crate::shortcut::{Modifier, Shortcut};
+use crate::{
+    answers,
+    shortcut::{Modifier, Shortcut},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::PathBuf};
 
@@ -163,7 +166,7 @@ impl Default for Behaviour {
     }
 }
 
-/// Answers from Claude, in a card near the search box.
+/// Answers from a language model, in a card near the search box.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Answers {
@@ -172,11 +175,13 @@ pub struct Answers {
     /// asks about any query either way.
     pub ask_automatically: bool,
     pub position: AnswerPosition,
+    #[serde(flatten)]
+    pub source: answers::Source,
 }
 
 impl Default for Answers {
     fn default() -> Self {
-        Self { enabled: true, ask_automatically: true, position: AnswerPosition::AboveSearch }
+        Self { enabled: true, ask_automatically: true, position: AnswerPosition::AboveSearch, source: answers::Source::default() }
     }
 }
 

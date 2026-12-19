@@ -299,7 +299,7 @@ impl LauncherApp {
             apps_incoming: None,
             file_search: FileSearch::spawn(wake.clone()),
             everything_problem: None,
-            answers: Answers::spawn(test_mode.is_some(), wake.clone()),
+            answers: Answers::spawn(test_mode.is_some(), config.answers.source.clone(), wake.clone()),
             answer: None,
             chat: None,
             chat_messages_when_opened: 0,
@@ -307,7 +307,7 @@ impl LauncherApp {
             answered: HashMap::new(),
             query_changed_at: Instant::now(),
             no_key_found: false,
-            api_key_saved: api_key::read().is_some(),
+            api_key_saved: api_key::read(config.answers.source.provider).is_some(),
             api_key_error: None,
             recording_shortcut: false,
             dragged_pin: None,
@@ -410,7 +410,7 @@ impl LauncherApp {
         self.focus_query_next_frame = true;
         self.pointer_at_show = None;
         self.pointer_moved_since_shown = false;
-        self.api_key_saved = api_key::read().is_some();
+        self.api_key_saved = self.provider_key().is_some();
     }
 
     fn hide(&mut self, ctx: &egui::Context, reason: &str) {
@@ -704,12 +704,12 @@ impl LauncherApp {
                     card.copied_at = Some(Instant::now());
                 }
             }
-            Action::SaveApiKey(key) => match api_key::save(key.trim()) {
+            Action::SaveApiKey(key) => match api_key::save(self.config.answers.source.provider, key.trim()) {
                 Ok(()) => {
-                    self.api_key_saved = api_key::read().is_some();
+                    self.api_key_saved = self.provider_key().is_some();
                     self.api_key_error = None;
                     self.no_key_found = false;
-                    self.answers.key_changed();
+                    self.answers.reconfigure(self.config.answers.source.clone());
                 }
                 Err(reason) => self.api_key_error = Some(reason),
             },
@@ -720,9 +720,9 @@ impl LauncherApp {
                 }
             }
             Action::RemoveApiKey => {
-                api_key::remove();
-                self.api_key_saved = api_key::read().is_some();
-                self.answers.key_changed();
+                api_key::remove(self.config.answers.source.provider);
+                self.api_key_saved = self.provider_key().is_some();
+                self.answers.reconfigure(self.config.answers.source.clone());
             }
             Action::RecordShortcut => {
                 self.recording_shortcut = true;
@@ -776,6 +776,11 @@ impl LauncherApp {
         }
     }
 
+    /// The key saved for the answer provider.
+    fn provider_key(&self) -> Option<String> {
+        api_key::read(self.config.answers.source.provider)
+    }
+
     /// Re-applies settings that live outside the config file.
     pub fn settings_changed(&mut self, ctx: &egui::Context, previous: &Config) {
         let width_gained = self.config.appearance.width - previous.appearance.width;
@@ -803,6 +808,13 @@ impl LauncherApp {
         }
         if config.search.steam_enabled != previous.search.steam_enabled {
             self.reload_apps(ctx);
+        }
+        if self.config.answers.source != previous.answers.source {
+            self.answers.reconfigure(self.config.answers.source.clone());
+            self.api_key_saved = self.provider_key().is_some();
+            self.api_key_error = None;
+            self.no_key_found = false;
+            self.answered.clear();
         }
         self.config.save();
     }
