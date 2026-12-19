@@ -3,10 +3,16 @@
 //! file is renamed to `events.previous.log` and started afresh.
 
 use crate::config;
-use std::{fmt::Display, fs::OpenOptions, io::Write, path::PathBuf};
+use std::{
+    fmt::Display,
+    fs::OpenOptions,
+    io::Write,
+    path::PathBuf,
+    sync::{OnceLock, mpsc},
+};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HWND},
+        Foundation::{CloseHandle, HWND, SYSTEMTIME},
         System::{
             SystemInformation::GetLocalTime,
             Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
@@ -22,13 +28,41 @@ fn log_path() -> PathBuf {
     config::data_dir().join("events.log")
 }
 
-/// Appends a line, prefixed with the local date and time to the millisecond.
+type Line = Box<dyn FnOnce() -> String + Send>;
+
+static WRITER: OnceLock<mpsc::Sender<(SYSTEMTIME, Line)>> = OnceLock::new();
+
+/// Appends a line, prefixed with the local date and time to the millisecond. The file is
+/// written on a thread of its own, so callers never wait on the disk.
 pub fn write(line: impl Display) {
+    let line = line.to_string();
+    write_later(move || line);
+}
+
+/// Like `write`, with the line worked out on the log's thread: for the keyboard hook,
+/// which Windows removes if it takes too long to return.
+pub fn write_later(line: impl FnOnce() -> String + Send + 'static) {
+    let now = unsafe { GetLocalTime() };
+    let writer = WRITER.get_or_init(|| {
+        let (lines, incoming) = mpsc::channel::<(SYSTEMTIME, Line)>();
+        std::thread::Builder::new()
+            .name("event log".into())
+            .spawn(move || {
+                for (at, line) in incoming {
+                    append(at, &line());
+                }
+            })
+            .expect("spawn event log thread");
+        lines
+    });
+    let _ = writer.send((now, Box::new(line)));
+}
+
+fn append(t: SYSTEMTIME, line: &str) {
     let path = log_path();
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > LARGEST_LOG) {
         let _ = std::fs::rename(&path, path.with_file_name("events.previous.log"));
     }
-    let t = unsafe { GetLocalTime() };
     let stamped = format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}  {line}\n",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds

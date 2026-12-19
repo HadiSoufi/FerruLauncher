@@ -18,7 +18,8 @@ use std::{
     time::Instant,
 };
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
     UI::{
         Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
@@ -26,9 +27,9 @@ use windows::Win32::{
             VK_RWIN,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT,
-            LLKHF_INJECTED, MSG, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_KEYDOWN,
-            WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
+            LLKHF_INJECTED, MSG, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
         },
     },
 };
@@ -41,6 +42,10 @@ const COMBINATION_HOTKEY_ID: i32 = 1;
 const RELOAD_SHORTCUT_MESSAGE: u32 = WM_APP + 1;
 const START_RECORDING_MESSAGE: u32 = WM_APP + 2;
 const STOP_RECORDING_MESSAGE: u32 = WM_APP + 3;
+/// How often the keyboard hook is put back. Windows removes a low-level hook, without
+/// telling it, when a call to it does not return in time (LowLevelHooksTimeout), which
+/// heavy load alone can cause.
+const HOOK_REINSTALL_MS: u32 = 2000;
 
 static SHORTCUT: Mutex<Option<Shortcut>> = Mutex::new(None);
 /// Windows refused the combination: another program, or Windows itself, has it.
@@ -146,8 +151,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             let vk = info.vkCode as u16;
             let windows_key = Modifier::of_key(vk) == Some(Modifier::Win);
             if windows_key && down && !WINDOWS_KEY_HELD.replace(true) {
-                let front = unsafe { GetForegroundWindow() };
-                event_log::write(format_args!("Windows key down; {} in front", event_log::describe_window(front)));
+                let front = unsafe { GetForegroundWindow() }.0 as isize;
+                event_log::write_later(move || {
+                    format!("Windows key down; {} in front", event_log::describe_window(HWND(front as *mut _)))
+                });
             }
             if let Some(decision) = record_key(vk, down) {
                 match decision {
@@ -202,7 +209,9 @@ pub fn spawn(hotkeys: &Hotkeys) {
         .name("hotkeys".into())
         .spawn(|| unsafe {
             HOTKEY_THREAD.register_current();
-            let _hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0);
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            let mut hook = install_keyboard_hook();
+            SetTimer(None, 0, HOOK_REINSTALL_MS, None);
             register_combination();
 
             let mut msg = MSG::default();
@@ -213,6 +222,7 @@ pub fn spawn(hotkeys: &Hotkeys) {
                             signal::request_toggle(ToggleSource::ShortcutCombination);
                         }
                     }
+                    WM_TIMER => hook = reinstall_keyboard_hook(hook),
                     RELOAD_SHORTCUT_MESSAGE => register_combination(),
                     START_RECORDING_MESSAGE => RECORDER.with(|r| *r.borrow_mut() = Some(Recorder::default())),
                     STOP_RECORDING_MESSAGE => RECORDER.with(|r| {
@@ -230,6 +240,24 @@ pub fn spawn(hotkeys: &Hotkeys) {
             }
         })
         .expect("spawn hotkey thread");
+}
+
+fn install_keyboard_hook() -> Option<HHOOK> {
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0) };
+    if let Err(error) = &hook {
+        event_log::write(format_args!("keyboard hook could not be installed: {error}"));
+    }
+    hook.ok()
+}
+
+/// Removes the keyboard hook and installs it again, logging when Windows had already removed it.
+fn reinstall_keyboard_hook(hook: Option<HHOOK>) -> Option<HHOOK> {
+    if let Some(hook) = hook
+        && unsafe { UnhookWindowsHookEx(hook) }.is_err()
+    {
+        event_log::write("keyboard hook was no longer installed (Windows removes one that answers too slowly); installed again");
+    }
+    install_keyboard_hook()
 }
 
 /// Applies a changed shortcut to the running hotkey thread.
