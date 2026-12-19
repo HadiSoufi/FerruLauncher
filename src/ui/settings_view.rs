@@ -418,7 +418,7 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                     toggle_recording = true;
                 }
             });
-            rows.row("Ask AI as you type", |ui| {
+            rows.row("Auto-ask AI", |ui| {
                 toggle(ui, p, &mut answers.ask_automatically);
             });
             rows.block("Answer position", |ui| {

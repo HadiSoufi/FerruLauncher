@@ -208,7 +208,8 @@ pub fn spawn(launcher: HWND, glass: Option<HWND>) {
                                     && !crate::hotkey::windows_key_passed_on_since(since)
                                     && is_start(front)
                                 {
-                                    event_log::write("Start came to the front though Windows saw no Windows key; taking the front back");
+                                    event_log::write("Start came to the front though Windows saw no Windows key; closing it with Escape");
+                                    close_start();
                                     signal::request_focus();
                                 }
                             }
@@ -245,6 +246,12 @@ pub fn recheck_front_window() {
 }
 
 /// Start, or Search, which hosts Start on newer Windows 11.
+/// Start has keyboard focus while it is in front, so an Escape sent now reaches it.
+fn close_start() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_ESCAPE};
+    crate::hotkey::send_keys([(VK_ESCAPE.0, KEYBD_EVENT_FLAGS(0)), (VK_ESCAPE.0, KEYEVENTF_KEYUP)]);
+}
+
 fn is_start(hwnd: HWND) -> bool {
     matches!(event_log::program_of(hwnd).as_str(), "SearchHost.exe" | "StartMenuExperienceHost.exe")
 }
