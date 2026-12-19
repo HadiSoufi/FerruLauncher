@@ -188,16 +188,16 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let (recording, can_record) = (app.recording_shortcut, app.can_record_shortcut());
     let shortcut = app.config.hotkeys.launch_with;
     let description = if !can_record {
-        "Shortcuts are off in this copy (started with --no-hotkeys)."
+        "Unavailable when started with --no-hotkeys"
     } else if recording {
-        "Press the new shortcut, or Esc to cancel. A modifier key such as Win or Ctrl can be tapped on its own."
+        "Press keys, or tap a single modifier key"
     } else {
-        "Opens and closes the launcher. Click the shortcut to change it."
+        "Opens and closes the launcher"
     };
     let warning = match app.recorded_shortcut_problem {
         Some(problem) => Some(problem.to_string()),
         None if !recording && hotkey::registration_failed() => {
-            Some(format!("{shortcut} is taken by Windows or another program. Choose another shortcut."))
+            Some(format!("{shortcut} is already in use"))
         }
         None => None,
     };
@@ -210,16 +210,16 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
             });
         });
-        rows.row("Hide when inactive", Some("Close the launcher when you click outside it or switch windows."), |ui| {
+        rows.row("Hide when inactive", Some("When you click elsewhere or switch windows"), |ui| {
             toggle(ui, p, &mut config.behaviour.hide_when_focus_lost);
         });
-        rows.row("Start with Windows", Some("Run the launcher when you sign in."), |ui| {
+        rows.row("Start with Windows", None, |ui| {
             toggle(ui, p, &mut config.behaviour.start_with_windows);
         });
     });
     let file = data_dir().join("config.toml").display().to_string();
     card(ui, p, |rows| {
-        rows.row("Settings file", Some(&file), |ui| {
+        rows.row("Settings file", Detail::Path(&file), |ui| {
             if ui.button("Show in folder").clicked() {
                 actions.push(Action::RevealSettingsFile);
             }
@@ -231,7 +231,7 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
     let p = app.palette;
     let appearance = &mut app.config.appearance;
     card(ui, p, |rows| {
-        rows.row("Windows colours", Some("Follow the system theme and accent colour."), |ui| {
+        rows.row("Windows colours", Some("Match the system theme and accent colour"), |ui| {
             toggle(ui, p, &mut appearance.match_windows);
         });
         rows.enabled = !appearance.match_windows;
@@ -243,11 +243,11 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
         });
     });
     card(ui, p, |rows| {
-        rows.row("Background", Some("Glass blurs what is behind the launcher."), |ui| {
+        rows.row("Background", None, |ui| {
             segmented(ui, p, &mut appearance.backdrop, &[(Backdrop::Glass, "Glass"), (Backdrop::Solid, "Solid")], None);
         });
         rows.enabled = appearance.backdrop == Backdrop::Glass;
-        rows.row("Tint", Some("How much colour is laid over the glass."), |ui| {
+        rows.row("Tint opacity", None, |ui| {
             ui.add(
                 egui::Slider::new(&mut appearance.tint_opacity, 0.0..=1.0)
                     .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
@@ -265,19 +265,19 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
     let p = app.palette;
     let search = &mut app.config.search;
     card(ui, p, |rows| {
-        rows.row("Results", Some("The most results shown at once."), |ui| {
+        rows.row("Maximum results", None, |ui| {
             ui.add(egui::Slider::new(&mut search.max_results, 3..=20));
         });
     });
     card(ui, p, |rows| {
-        rows.row("File search", Some("Find files and folders with Everything."), |ui| {
+        rows.row("File search", Some("Files and folders from Everything"), |ui| {
             toggle(ui, p, &mut search.everything_enabled);
         });
         rows.enabled = search.everything_enabled;
-        rows.row("Everything instance", Some("Leave empty for the default instance."), |ui| {
+        rows.row("Everything instance", Some("Only needed for a named instance"), |ui| {
             ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
         });
-        rows.block("Excluded folders", Some("Files in these folders are left out of results."), |ui| {
+        rows.block("Excluded folders", Some("Not shown in results"), |ui| {
             let mut remove = None;
             for (index, path) in search.excluded_paths.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -315,14 +315,14 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let key_error = app.api_key_error.clone();
     let answers = &mut app.config.answers;
     card(ui, p, |rows| {
-        rows.row("Answers", Some(&format!("Answer questions with {MODEL_NAME}. Click an answer to chat.")), |ui| {
+        rows.row("Answers", Detail::Text(&format!("Quick answers from {MODEL_NAME}")), |ui| {
             toggle(ui, p, &mut answers.enabled);
         });
         rows.enabled = answers.enabled;
-        rows.row("Ask automatically", Some("Ask when a search looks like a question. Press Tab to ask about any search."), |ui| {
+        rows.row("Ask automatically", Some("When a search looks like a question; Tab asks for any search"), |ui| {
             toggle(ui, p, &mut answers.ask_automatically);
         });
-        rows.block("Position", Some("Where answers appear."), |ui| {
+        rows.block("Position", None, |ui| {
             let options = [
                 (AnswerPosition::AboveSearch, "Above search"),
                 (AnswerPosition::BetweenSearchAndResults, "Below search"),
@@ -335,13 +335,13 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     card(ui, p, |rows| {
         rows.enabled = answers.enabled;
         if key_saved {
-            rows.row("API key", Some("Saved in Windows Credential Manager."), |ui| {
+            rows.row("API key", Some("Stored in Windows Credential Manager"), |ui| {
                 if ui.button("Remove").clicked() {
                     actions.push(Action::RemoveApiKey);
                 }
             });
         } else {
-            rows.block("API key", Some("Create a key at platform.claude.com. It is saved in Windows Credential Manager."), |ui| {
+            rows.block("API key", Some("Create one at platform.claude.com; stored in Windows Credential Manager"), |ui| {
                 let typed_id = Id::unique("typed-api-key");
                 let mut typed: String = ui.data_mut(|d| d.get_temp(typed_id).unwrap_or_default());
                 ui.horizontal(|ui| {
@@ -374,7 +374,7 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let icons: Vec<Option<TextureId>> = pins.iter().map(|pin| app.icons.get(&pin.target).map(|t| t.id())).collect();
     card(ui, p, |rows| {
         if pins.is_empty() {
-            rows.row("No pinned items", Some("Search above, or select a search result and press Ctrl+P."), |_| {});
+            rows.row("No pins", Some("Search above, or press Ctrl+P on a search result"), |_| {});
         }
         for (index, pin) in pins.iter().enumerate() {
             rows.item(icons[index], &pin.name, |ui| {
@@ -429,7 +429,7 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 .frame(egui::Frame::NONE)
                 .font(theme::text(14.0))
                 .text_color(p.text)
-                .hint_text(egui::RichText::new("Search for an app, game, file or folder to pin").color(p.text_faint))
+                .hint_text(egui::RichText::new("Search apps, games and files").color(p.text_faint))
                 .align(Align2::LEFT_CENTER)
                 .desired_width(text_rect.width()),
         );
@@ -441,7 +441,7 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
         rows.count = 1;
         for (item, icon, pinned) in &results {
-            rows.row_with_icon(Some(*icon), &item.title, Some(&item.subtitle), None, |ui| {
+            rows.row_with_icon(Some(*icon), &item.title, Detail::Path(&item.subtitle), None, |ui| {
                 if *pinned {
                     ui.add_enabled(false, egui::Button::new("Pinned"));
                 } else if ui.button("Pin").clicked() {
@@ -450,7 +450,7 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             });
         }
         if searching && results.is_empty() {
-            rows.row("No matches", None, |_| {});
+            rows.row("No results", None, |_| {});
         }
     });
 }
@@ -482,6 +482,22 @@ fn card(ui: &mut Ui, p: theme::Palette, rows: impl FnOnce(&mut Rows)) {
         });
 }
 
+/// The line under a row's name.
+#[derive(Clone, Copy)]
+enum Detail<'a> {
+    None,
+    /// Wraps to as many lines as it needs.
+    Text(&'a str),
+    /// Kept to one line: a long path keeps its drive and the folders nearest its end.
+    Path(&'a str),
+}
+
+impl<'a> From<Option<&'a str>> for Detail<'a> {
+    fn from(text: Option<&'a str>) -> Self {
+        text.map_or(Detail::None, Detail::Text)
+    }
+}
+
 struct Rows<'a> {
     ui: &'a mut Ui,
     p: theme::Palette,
@@ -497,18 +513,18 @@ struct Rows<'a> {
 impl Rows<'_> {
     /// A setting: its name, and a description under it, on the left; its control on
     /// the right, centred against the text.
-    fn row(&mut self, title: &str, description: Option<&str>, control: impl FnOnce(&mut Ui)) {
-        self.row_with_icon(None, title, description, None, control);
+    fn row<'d>(&mut self, title: &str, detail: impl Into<Detail<'d>>, control: impl FnOnce(&mut Ui)) {
+        self.row_with_icon(None, title, detail.into(), None, control);
     }
 
     /// A row with a line under its description in the warning colour.
     fn row_with_warning(&mut self, title: &str, description: Option<&str>, warning: Option<&str>, control: impl FnOnce(&mut Ui)) {
-        self.row_with_icon(None, title, description, warning, control);
+        self.row_with_icon(None, title, description.into(), warning, control);
     }
 
     /// A row led by an icon, such as a pinned item.
     fn item(&mut self, icon: Option<TextureId>, title: &str, control: impl FnOnce(&mut Ui)) {
-        self.row_with_icon(Some(icon), title, None, None, control);
+        self.row_with_icon(Some(icon), title, Detail::None, None, control);
     }
 
     /// `icon`: None for no icon column; Some(None) for an icon not loaded yet.
@@ -516,7 +532,7 @@ impl Rows<'_> {
         &mut self,
         icon: Option<Option<TextureId>>,
         title: &str,
-        description: Option<&str>,
+        detail: Detail,
         warning: Option<&str>,
         control: impl FnOnce(&mut Ui),
     ) {
@@ -533,21 +549,21 @@ impl Rows<'_> {
         let text_width = (width - 2.0 * ROW_PADDING.x - icon_width - control_width - ROW_GAP).max(60.0);
         let fade = |colour: Color32| if enabled { colour } else { colour.gamma_multiply(0.45) };
         let title_text = ui.painter().layout(title.to_owned(), theme::text(14.0), fade(p.text), text_width);
-        // An item's description is where it is, kept to one line.
-        let description_text = description.map(|d| match icon {
-            Some(_) => {
+        let description_text = match detail {
+            Detail::None => None,
+            Detail::Text(text) => Some(ui.painter().layout(text.to_owned(), theme::text(12.0), fade(p.text_muted), text_width)),
+            Detail::Path(path) => {
                 let mut job = egui::text::LayoutJob::simple(
-                    fit_path(ui, d, theme::text(12.0), text_width),
+                    fit_path(ui, path, theme::text(12.0), text_width),
                     theme::text(12.0),
                     fade(p.text_muted),
                     text_width,
                 );
                 job.wrap.max_rows = 1;
                 job.wrap.break_anywhere = true;
-                ui.painter().layout_job(job)
+                Some(ui.painter().layout_job(job))
             }
-            None => ui.painter().layout(d.to_owned(), theme::text(12.0), fade(p.text_muted), text_width),
-        });
+        };
         let warning_text = warning.map(|w| ui.painter().layout(w.to_owned(), theme::text(12.0), fade(p.warning), text_width));
         let text_height = title_text.size().y
             + description_text.as_ref().map_or(0.0, |d| 1.0 + d.size().y)

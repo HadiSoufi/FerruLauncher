@@ -109,7 +109,7 @@ impl Shortcut {
     pub fn problem(&self) -> Option<&'static str> {
         match self {
             Shortcut::Combination { modifiers, key } if modifiers.is_empty() && !is_function_key(*key) => {
-                Some("Hold Ctrl, Alt, Shift or Win with that key, so it can still be typed.")
+                Some("Add Ctrl, Alt, Shift or Win to this key")
             }
             _ => None,
         }
