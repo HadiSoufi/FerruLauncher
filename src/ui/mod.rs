@@ -16,6 +16,7 @@ use crate::{
     icons::IconCache,
     ranking::{self, ResultKind},
     shell::{self, InstalledApp},
+    shortcut::RecordingOutcome,
     dismiss, event_log,
     signal::{self, HideReason},
     test_control::{Command, TestControl},
@@ -105,6 +106,9 @@ pub enum Action {
     SaveApiKey(String),
     RemoveApiKey,
     RevealSettingsFile,
+    /// Records the next shortcut pressed as the launch shortcut.
+    RecordShortcut,
+    StopRecordingShortcut,
 }
 
 /// Where the answer above the search box has got to.
@@ -268,6 +272,10 @@ pub struct LauncherApp {
     pub api_key_saved: bool,
     /// Why the last attempt to save a key failed.
     pub api_key_error: Option<String>,
+    /// The next shortcut pressed becomes the launch shortcut (`hotkey::start_recording`).
+    pub recording_shortcut: bool,
+    /// Why the last shortcut recorded was not used.
+    pub recorded_shortcut_problem: Option<&'static str>,
     /// Pixels to move the window down at the start of the next frame, whose layout has
     /// that much less room above the search box.
     window_shift: Option<i32>,
@@ -336,6 +344,8 @@ impl LauncherApp {
             no_key_found: false,
             api_key_saved: api_key::read().is_some(),
             api_key_error: None,
+            recording_shortcut: false,
+            recorded_shortcut_problem: None,
             window_shift: None,
             settings_scroll: 0.0,
             settings_scrolling: false,
@@ -446,6 +456,8 @@ impl LauncherApp {
     fn hide(&mut self, ctx: &egui::Context, reason: &str) {
         event_log::write(format_args!("hidden: {reason}"));
         dismiss::stop_watching();
+        self.stop_recording_shortcut();
+        self.recorded_shortcut_problem = None;
         self.answers.stop();
         self.answer = None;
         if let Some(message) = self.chat.as_mut().and_then(|c| c.messages.last_mut()).filter(|m| !matches!(m.state, AnswerState::Ended(_))) {
@@ -834,6 +846,7 @@ impl LauncherApp {
             }
             Action::OpenSettings => self.view = View::Settings,
             Action::CloseSettings | Action::CloseChat => {
+                self.stop_recording_shortcut();
                 self.view = View::Search;
                 self.focus_query_next_frame = true;
             }
@@ -899,6 +912,55 @@ impl LauncherApp {
                 self.api_key_saved = api_key::read().is_some();
                 self.answers.key_changed();
             }
+            Action::RecordShortcut => {
+                self.recording_shortcut = true;
+                self.recorded_shortcut_problem = None;
+                hotkey::start_recording();
+            }
+            Action::StopRecordingShortcut => {
+                self.stop_recording_shortcut();
+                self.recorded_shortcut_problem = None;
+            }
+        }
+    }
+
+    fn stop_recording_shortcut(&mut self) {
+        if self.recording_shortcut {
+            self.recording_shortcut = false;
+            hotkey::stop_recording();
+        }
+    }
+
+    /// Whether a shortcut can be recorded: the keyboard hook is running, or test mode's
+    /// `record-shortcut` step stands in for it.
+    pub fn can_record_shortcut(&self) -> bool {
+        hotkey::is_running() || self.test_mode.is_some()
+    }
+
+    /// Uses the shortcut the keyboard hook recorded, unless it is not allowed.
+    fn receive_recorded_shortcut(&mut self, ctx: &egui::Context) {
+        let Some(outcome) = hotkey::take_recording_outcome() else { return };
+        if !self.recording_shortcut {
+            return;
+        }
+        match outcome {
+            RecordingOutcome::Cancelled => {
+                self.recording_shortcut = false;
+                self.recorded_shortcut_problem = None;
+            }
+            RecordingOutcome::Recorded(shortcut) => match shortcut.problem() {
+                Some(problem) => {
+                    self.recorded_shortcut_problem = Some(problem);
+                    hotkey::start_recording();
+                }
+                None => {
+                    self.recording_shortcut = false;
+                    self.recorded_shortcut_problem = None;
+                    let previous = self.config.clone();
+                    self.config.hotkeys.launch_with = shortcut;
+                    self.settings_changed(ctx, &previous);
+                }
+            },
         }
     }
 
@@ -1051,6 +1113,7 @@ impl LauncherApp {
                     }
                     continue;
                 }
+                Command::EndShortcutRecording(outcome) => hotkey::deliver_recording_outcome(outcome),
                 Command::State => {
                     let reply = format!("ok {}", self.describe_state(ctx));
                     if let Some(control) = &self.test_control {
@@ -1087,7 +1150,7 @@ impl LauncherApp {
             let height_points = window::screen_rect(hwnd).3 as f32 / ctx.pixels_per_point();
             visible == self.visible && (!visible || (height_points - self.last_height).abs() < 1.5)
         });
-        background_done && window_matches
+        background_done && window_matches && !ctx.will_discard()
     }
 
     /// Called at the end of every frame while a command waits for its reply.
@@ -1104,10 +1167,12 @@ impl LauncherApp {
         }
     }
 
-    /// Called at the start of every frame: answers a command whose settled frame has
-    /// been drawn, provided nothing has changed since.
+    /// Called at the start of every frame: answers a command once two frames in a row
+    /// have ended settled. One is not enough: an action can switch the view at the end
+    /// of a frame that was settled on the view it drew, and the next frame resizes the
+    /// window for the new one.
     fn send_settled_reply(&mut self, ctx: &egui::Context) {
-        let ready = self.pending_reply.as_ref().and_then(|p| p.settled_in_frame).is_some_and(|f| f < self.frame_number);
+        let ready = self.pending_reply.as_ref().and_then(|p| p.settled_in_frame).is_some_and(|f| f + 1 < self.frame_number);
         if ready {
             self.pending_reply = None;
             let reply = format!("ok {}", self.describe_state(ctx));
@@ -1164,6 +1229,7 @@ impl LauncherApp {
         };
         format!(
             "visible={} view={view} query={:?} results={} pinned={} selected={} file_search={file_search} answer={answer} chat={chat} \
+             launch_with={} recording_shortcut={} shortcut_problem={:?} \
              theme={} brightness_behind={behind} tint_opacity={:.2} \
              window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
             if self.visible { "yes" } else { "no" },
@@ -1171,6 +1237,9 @@ impl LauncherApp {
             self.results.len(),
             self.config.pinned.len(),
             self.selected,
+            self.config.hotkeys.launch_with,
+            if self.recording_shortcut { "yes" } else { "no" },
+            self.recorded_shortcut_problem.unwrap_or("none"),
             if self.palette.dark { "dark" } else { "light" },
             f32::from(self.palette.tint.a()) / 255.0,
             shapes.join(" "),
@@ -1202,6 +1271,7 @@ impl eframe::App for LauncherApp {
             event_log::write(format_args!("window got: {messages}"));
         }
         self.receive_background_work(ctx);
+        self.receive_recorded_shortcut(ctx);
         if self.query != self.results_query {
             self.on_query_changed();
         }

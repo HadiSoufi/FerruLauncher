@@ -5,6 +5,8 @@ use super::{Action, LauncherApp, search_view::SHAPE_RADIUS, theme, theme::glyph}
 use crate::{
     answers::MODEL_NAME,
     config::{AnswerPosition, Backdrop, data_dir},
+    hotkey,
+    shortcut::Shortcut,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, UiBuilder,
@@ -84,21 +86,26 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> f3
     let shape = app.glass_shape(page_rect, SHAPE_RADIUS, app.palette.outline(app.palette.hairline));
     ui.painter().add(shape);
 
-    let (escape, next_page, previous_page) = ctx.input_mut(|i| {
+    let (escape, previous_page, next_page) = ctx.input_mut(|i| {
+        // Ctrl+Shift+Tab first: the Ctrl+Tab pattern also matches with Shift held.
         (
             i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-            i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab),
             i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab),
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab),
         )
     });
     if escape {
-        actions.push(Action::CloseSettings);
+        // While recording, the keyboard hook keeps Esc from egui; this covers test mode.
+        actions.push(if app.recording_shortcut { Action::StopRecordingShortcut } else { Action::CloseSettings });
     }
     let index = Page::ALL.iter().position(|p| *p == app.settings_page).unwrap_or(0);
     if next_page {
         app.settings_page = Page::ALL[(index + 1) % Page::ALL.len()];
     } else if previous_page {
         app.settings_page = Page::ALL[(index + Page::ALL.len() - 1) % Page::ALL.len()];
+    }
+    if app.recording_shortcut && app.settings_page != Page::General {
+        actions.push(Action::StopRecordingShortcut);
     }
 
     let inner = page_rect.shrink(PADDING);
@@ -178,13 +185,30 @@ fn draw_sidebar(app: &mut LauncherApp, ui: &mut Ui, sidebar: Rect, actions: &mut
 
 fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = app.palette;
+    let (recording, can_record) = (app.recording_shortcut, app.can_record_shortcut());
+    let shortcut = app.config.hotkeys.launch_with;
+    let description = if !can_record {
+        "Shortcuts are off in this copy (started with --no-hotkeys)."
+    } else if recording {
+        "Press the new shortcut, or Esc to cancel. A modifier key such as Win or Ctrl can be tapped on its own."
+    } else {
+        "Opens and closes the launcher. Click the shortcut to change it."
+    };
+    let warning = match app.recorded_shortcut_problem {
+        Some(problem) => Some(problem.to_string()),
+        None if !recording && hotkey::registration_failed() => {
+            Some(format!("{shortcut} is taken by Windows or another program. Choose another shortcut."))
+        }
+        None => None,
+    };
     let config = &mut app.config;
     card(ui, p, |rows| {
-        rows.row("Windows key", Some("Open the launcher by tapping the Windows key on its own."), |ui| {
-            toggle(ui, p, &mut config.hotkeys.tap_windows_key);
-        });
-        rows.row("Alt+Space", Some("Open the launcher with Alt+Space."), |ui| {
-            toggle(ui, p, &mut config.hotkeys.alt_space);
+        rows.row_with_warning("Launch with", Some(description), warning.as_deref(), |ui| {
+            ui.add_enabled_ui(can_record, |ui| {
+                if shortcut_button(ui, p, shortcut, recording).clicked() {
+                    actions.push(if recording { Action::StopRecordingShortcut } else { Action::RecordShortcut });
+                }
+            });
         });
         rows.row("Hide when inactive", Some("Close the launcher when you click outside it or switch windows."), |ui| {
             toggle(ui, p, &mut config.behaviour.hide_when_focus_lost);
@@ -405,16 +429,28 @@ impl Rows<'_> {
     /// A setting: its name, and a description under it, on the left; its control on
     /// the right, centred against the text.
     fn row(&mut self, title: &str, description: Option<&str>, control: impl FnOnce(&mut Ui)) {
-        self.row_with_icon(None, title, description, control);
+        self.row_with_icon(None, title, description, None, control);
+    }
+
+    /// A row with a line under its description in the warning colour.
+    fn row_with_warning(&mut self, title: &str, description: Option<&str>, warning: Option<&str>, control: impl FnOnce(&mut Ui)) {
+        self.row_with_icon(None, title, description, warning, control);
     }
 
     /// A row led by an icon, such as a pinned item.
     fn item(&mut self, icon: Option<TextureId>, title: &str, control: impl FnOnce(&mut Ui)) {
-        self.row_with_icon(Some(icon), title, None, control);
+        self.row_with_icon(Some(icon), title, None, None, control);
     }
 
     /// `icon`: None for no icon column; Some(None) for an icon not loaded yet.
-    fn row_with_icon(&mut self, icon: Option<Option<TextureId>>, title: &str, description: Option<&str>, control: impl FnOnce(&mut Ui)) {
+    fn row_with_icon(
+        &mut self,
+        icon: Option<Option<TextureId>>,
+        title: &str,
+        description: Option<&str>,
+        warning: Option<&str>,
+        control: impl FnOnce(&mut Ui),
+    ) {
         const ICON_SIZE: f32 = 22.0;
         self.divider();
         let (p, enabled) = (self.p, self.enabled);
@@ -430,7 +466,10 @@ impl Rows<'_> {
         let title_text = ui.painter().layout(title.to_owned(), theme::text(14.0), fade(p.text), text_width);
         let description_text =
             description.map(|d| ui.painter().layout(d.to_owned(), theme::text(12.0), fade(p.text_muted), text_width));
-        let text_height = title_text.size().y + description_text.as_ref().map_or(0.0, |d| 1.0 + d.size().y);
+        let warning_text = warning.map(|w| ui.painter().layout(w.to_owned(), theme::text(12.0), fade(p.warning), text_width));
+        let text_height = title_text.size().y
+            + description_text.as_ref().map_or(0.0, |d| 1.0 + d.size().y)
+            + warning_text.as_ref().map_or(0.0, |w| 3.0 + w.size().y);
         let content_height = text_height.max(ROW_MIN_CONTENT_HEIGHT);
         let (rect, _) = ui.allocate_exact_size(vec2(width, content_height + 2.0 * ROW_PADDING.y), Sense::hover());
         let inner = rect.shrink2(ROW_PADDING);
@@ -446,8 +485,15 @@ impl Rows<'_> {
         let text_top = inner.center().y - text_height / 2.0;
         let title_height = title_text.size().y;
         ui.painter().galley(pos2(text_left, text_top), title_text, p.text);
+        let mut line_top = text_top + title_height;
         if let Some(description_text) = description_text {
-            ui.painter().galley(pos2(text_left, text_top + title_height + 1.0), description_text, p.text_muted);
+            line_top += 1.0;
+            let height = description_text.size().y;
+            ui.painter().galley(pos2(text_left, line_top), description_text, p.text_muted);
+            line_top += height;
+        }
+        if let Some(warning_text) = warning_text {
+            ui.painter().galley(pos2(text_left, line_top + 3.0), warning_text, p.warning);
         }
 
         let control_rect = Rect::from_min_max(pos2(text_left + text_width + ROW_GAP, inner.top()), inner.max);
@@ -458,7 +504,10 @@ impl Rows<'_> {
         control(&mut control_ui);
         let used = control_ui.min_rect().width();
         if (used - control_width).abs() > 0.5 {
+            // The text was wrapped to the old width; this pass is not shown, and the next
+            // one wraps it to the new width.
             ui.data_mut(|d| d.insert_temp(control_width_id, used));
+            ui.ctx().request_discard("a settings row's control changed width");
             ui.ctx().request_repaint();
         }
     }
@@ -496,6 +545,42 @@ impl Rows<'_> {
 }
 
 /// An on/off switch.
+/// The launch shortcut as key caps, in a button that records a new one; while
+/// recording it asks for the shortcut instead.
+fn shortcut_button(ui: &mut Ui, p: theme::Palette, shortcut: Shortcut, recording: bool) -> egui::Response {
+    const CAP_HEIGHT: f32 = 24.0;
+    const CAP_PADDING: f32 = 8.0;
+    const CAP_GAP: f32 = 4.0;
+    const AROUND_CAPS: f32 = 3.0;
+    let labels = if recording { vec!["Press a shortcut…".to_string()] } else { shortcut.key_names() };
+    let galleys: Vec<_> = labels.iter().map(|label| ui.painter().layout_no_wrap(label.clone(), theme::text(13.0), p.text)).collect();
+    let caps_width =
+        galleys.iter().map(|g| g.size().x + 2.0 * CAP_PADDING).sum::<f32>() + CAP_GAP * galleys.len().saturating_sub(1) as f32;
+    let size = vec2(caps_width + 2.0 * AROUND_CAPS, CAP_HEIGHT + 2.0 * AROUND_CAPS);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    let description = if recording { "Press a shortcut".to_string() } else { format!("Launch with {shortcut}") };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &description));
+    let painter = ui.painter();
+    let radius = CornerRadius::same(8);
+    if recording {
+        painter.rect(rect, radius, p.selection, Stroke::new(1.5, p.accent), StrokeKind::Inside);
+    } else if response.hovered() {
+        painter.rect_filled(rect, radius, p.surface_hover);
+    }
+    let mut left = rect.left() + AROUND_CAPS;
+    for galley in galleys {
+        let cap = Rect::from_min_size(pos2(left, rect.top() + AROUND_CAPS), vec2(galley.size().x + 2.0 * CAP_PADDING, CAP_HEIGHT));
+        if !recording {
+            painter.rect(cap, CornerRadius::same(5), p.surface, Stroke::new(1.0, p.hairline), StrokeKind::Inside);
+        }
+        let colour = if recording { p.accent } else { p.text };
+        painter.galley(pos2(cap.left() + CAP_PADDING, cap.center().y - galley.size().y / 2.0), galley, colour);
+        left = cap.right() + CAP_GAP;
+    }
+    response
+}
+
 fn toggle(ui: &mut Ui, p: theme::Palette, on: &mut bool) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(40.0, 20.0), Sense::click());
     if response.clicked() {

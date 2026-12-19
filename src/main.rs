@@ -11,6 +11,7 @@ mod hotkey;
 mod icons;
 mod ranking;
 mod shell;
+mod shortcut;
 mod signal;
 mod steam;
 mod test_control;

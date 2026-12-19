@@ -17,8 +17,10 @@ const NO_TOGGLE: u8 = 0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ToggleSource {
-    WindowsKeyTap = 1,
-    AltSpace = 2,
+    /// The launch-with shortcut, a modifier tapped on its own.
+    ShortcutTap = 1,
+    /// The launch-with shortcut, a combination of keys.
+    ShortcutCombination = 2,
     /// `launcher --toggle` or `--show` started while the launcher was running.
     SecondCopy = 3,
     /// This copy was started with `--show`.
@@ -28,8 +30,8 @@ pub enum ToggleSource {
 impl ToggleSource {
     fn from_number(n: u8) -> Option<Self> {
         match n {
-            1 => Some(Self::WindowsKeyTap),
-            2 => Some(Self::AltSpace),
+            1 => Some(Self::ShortcutTap),
+            2 => Some(Self::ShortcutCombination),
             3 => Some(Self::SecondCopy),
             4 => Some(Self::StartedWithShow),
             _ => None,
@@ -38,8 +40,8 @@ impl ToggleSource {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::WindowsKeyTap => "Windows key tap",
-            Self::AltSpace => "Alt+Space",
+            Self::ShortcutTap => "a tap of the launch key",
+            Self::ShortcutCombination => "the launch shortcut",
             Self::SecondCopy => "a second copy started with --toggle or --show",
             Self::StartedWithShow => "starting with --show",
         }
@@ -59,7 +61,7 @@ pub fn set_ui_context(ctx: eframe::egui::Context) {
     let _ = UI_CONTEXT.set(ctx);
 }
 
-fn wake_ui() {
+pub fn wake_ui() {
     if let Some(ctx) = UI_CONTEXT.get() {
         ctx.request_repaint();
     }

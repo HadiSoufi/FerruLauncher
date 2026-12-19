@@ -1,5 +1,6 @@
 //! Settings and launch history, stored as files in %APPDATA%\Launcher.
 
+use crate::shortcut::{Modifier, Shortcut};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::PathBuf};
 
@@ -97,15 +98,13 @@ impl Default for Appearance {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Hotkeys {
-    /// Pressing and releasing the Windows key with nothing else opens the launcher.
-    pub tap_windows_key: bool,
-    /// Alt+Space opens the launcher.
-    pub alt_space: bool,
+    /// The shortcut that shows and hides the launcher.
+    pub launch_with: Shortcut,
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Self { tap_windows_key: true, alt_space: false }
+        Self { launch_with: Shortcut::Tap(Modifier::Win) }
     }
 }
 

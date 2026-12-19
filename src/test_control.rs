@@ -12,9 +12,13 @@
 //!   key CHORD                   press and release a key, e.g. `down`, `enter`, `ctrl+p`, `ctrl+comma`
 //!   click X Y | right-click X Y click at a point, in points from the window's top-left
 //!   state                       reply at once, without waiting to settle
+//!   record-shortcut SHORTCUT    end a recording of the launch shortcut as the keyboard
+//!                               hook would, with SHORTCUT ("Win", "Ctrl+Shift+K") or
+//!                               `cancel` (Esc); test mode has no keyboard hook
 //!
 //! Reply: `ok` or `error: ...`, then `key=value` fields describing the state.
 
+use crate::shortcut::{RecordingOutcome, Shortcut};
 use eframe::egui::{self, Key, Modifiers, PointerButton, pos2};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -36,6 +40,8 @@ pub enum Command {
     State,
     /// Where a click at this point (window pixels) lands, as `dismiss` sees it.
     ClickTarget { x: i32, y: i32 },
+    /// Ends a recording of the launch shortcut, as the keyboard hook does.
+    EndShortcutRecording(RecordingOutcome),
 }
 
 pub struct TestControl {
@@ -90,6 +96,10 @@ fn parse(line: &str) -> Result<Command, String> {
         "hide" => Ok(Command::Hide),
         "state" => Ok(Command::State),
         "query" => Ok(Command::Query(rest.to_string())),
+        "record-shortcut" => match rest.trim() {
+            "cancel" => Ok(Command::EndShortcutRecording(RecordingOutcome::Cancelled)),
+            text => Shortcut::try_from(text.to_string()).map(|s| Command::EndShortcutRecording(RecordingOutcome::Recorded(s))),
+        },
         "type" => Ok(Command::Input(vec![egui::Event::Text(rest.to_string())])),
         "key" => key_events(rest).map(Command::Input),
         "click" | "right-click" => {
