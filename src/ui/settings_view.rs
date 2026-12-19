@@ -210,7 +210,7 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
             });
         });
-        rows.row("Close on click outside", None, |ui| {
+        rows.row("Close on losing focus", None, |ui| {
             toggle(ui, p, &mut config.behaviour.hide_when_focus_lost);
         });
         rows.row("Start with Windows", None, |ui| {
@@ -275,19 +275,19 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
     let p = app.palette;
     let search = &mut app.config.search;
     card(ui, p, |rows| {
-        rows.row("Maximum results", None, |ui| {
+        rows.row("Max results", None, |ui| {
             ui.add(egui::Slider::new(&mut search.max_results, 3..=20));
         });
     });
     card(ui, p, |rows| {
-        rows.row("File search", Some("Files and folders from Everything"), |ui| {
+        rows.row("File search", None, |ui| {
             toggle(ui, p, &mut search.everything_enabled);
         });
         rows.enabled = search.everything_enabled;
-        rows.row("Everything instance", Some("Only needed for a named instance"), |ui| {
+        rows.row("Everything instance", None, |ui| {
             ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
         });
-        rows.block("Excluded folders", Some("Not shown in results"), |ui| {
+        rows.block("Excluded folders", None, |ui| {
             let new_path_id = Id::unique("new-excluded-path");
             let mut new_path: String = ui.data_mut(|d| d.get_temp(new_path_id).unwrap_or_default());
             ui.horizontal(|ui| {
