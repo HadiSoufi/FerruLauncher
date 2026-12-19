@@ -21,6 +21,7 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{
         Shutdown::LockWorkStation,
+        SystemInformation::GetTickCount,
         Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
     },
     UI::{
@@ -49,6 +50,8 @@ const STOP_RECORDING_MESSAGE: u32 = WM_APP + 3;
 /// telling it, when a call to it does not return in time (LowLevelHooksTimeout), which
 /// heavy load alone can cause.
 const HOOK_REINSTALL_MS: u32 = 2000;
+/// A Windows key event the hook reaches this long after it happened is logged.
+const LATE_HOOK_MS: u32 = 30;
 
 static SHORTCUT: Mutex<Option<Shortcut>> = Mutex::new(None);
 static KEEP_START_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -214,6 +217,11 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         if let (false, Some(down)) = (injected, down) {
             let vk = info.vkCode as u16;
             let windows_key = Modifier::of_key(vk) == Some(Modifier::Win);
+            let late_ms = unsafe { GetTickCount() }.wrapping_sub(info.time);
+            if windows_key && late_ms >= LATE_HOOK_MS {
+                let what = if down { "press" } else { "release" };
+                event_log::write(format_args!("keyboard hook reached a Windows key {what} {late_ms} ms after it happened"));
+            }
             if windows_key && down && !WINDOWS_KEY_HELD.replace(true) {
                 let front = unsafe { GetForegroundWindow() }.0 as isize;
                 event_log::write_later(move || {
