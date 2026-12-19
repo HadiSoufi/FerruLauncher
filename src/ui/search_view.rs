@@ -2,7 +2,10 @@
 //! (while the query is empty) or the results list, and the answer card: above the
 //! capsule, between it and the panel, at the top of the panel, or below the panel.
 
-use super::{Action, AnswerCard, AnswerState, FileSearchStatus, LauncherApp, ResultItem, ViewHeight, motion, theme, theme::glyph};
+use super::{
+    Action, ActiveShape, AnswerCard, AnswerState, FileSearchStatus, LauncherApp, ResultItem, ViewHeight, motion, theme,
+    theme::{Palette, glyph},
+};
 use crate::{
     answers::{AnswerEnd, MODEL_NAME},
     config::{AnswerPosition, LaunchTarget},
@@ -109,7 +112,10 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
     let panel_rect = Rect::from_min_size(pos2(area.left(), panel_top), vec2(area.width(), shown_height.unwrap_or(full_height)));
     let next_height = motion::next_frame(&ctx, panel_id).unwrap_or(panel_rect.height());
     let next_frame = Rect::from_min_size(pos2(area.left(), next_bottom + GAP), vec2(area.width(), next_height));
-    let outline = app.palette.outline(app.palette.hairline);
+    // The panel holds the highlight while it is on a result or tile, or on the card inside it.
+    let panel_active = app.active_shape == ActiveShape::Results
+        || (app.active_shape == ActiveShape::AnswerCard && position == Some(AnswerPosition::InsideResults));
+    let outline = shape_outline(&app.palette, motion::switch(&ctx, Id::unique("results panel active"), panel_active, motion::QUICK));
     let shape = app.moving_glass_shape(panel_rect, next_frame, SHAPE_RADIUS, outline);
     ui.painter().set(background, shape);
     bottom = panel_rect.bottom();
@@ -153,8 +159,8 @@ fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Act
     }
 
     let card_selectable = !query_empty && app.config.answers.enabled && app.answer.as_ref().is_some_and(opens_chat);
-    if !card_selectable {
-        app.answer_selected = false;
+    if !card_selectable && app.active_shape == ActiveShape::AnswerCard {
+        app.active_shape = ActiveShape::SearchBox;
     }
     if next {
         move_selection(app, item_count, card_selectable, 1);
@@ -162,7 +168,7 @@ fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Act
     if previous {
         move_selection(app, item_count, card_selectable, -1);
     }
-    if app.answer_selected {
+    if app.active_shape == ActiveShape::AnswerCard {
         if open {
             actions.push(Action::OpenChat);
         }
@@ -200,10 +206,12 @@ fn move_selection(app: &mut LauncherApp, item_count: usize, card_selectable: boo
     let card_first = app.config.answers.position != AnswerPosition::BelowResults;
     let card_slot = if card_first { 0 } else { item_count };
     let first_row_slot = usize::from(card_selectable && card_first);
-    let current = if app.answer_selected { card_slot } else { app.selected + first_row_slot };
+    let current = if app.active_shape == ActiveShape::AnswerCard { card_slot } else { app.selected + first_row_slot };
     let target = (current as isize + step).rem_euclid(slots as isize) as usize;
-    app.answer_selected = card_selectable && target == card_slot;
-    if !app.answer_selected {
+    if card_selectable && target == card_slot {
+        app.active_shape = ActiveShape::AnswerCard;
+    } else {
+        app.active_shape = ActiveShape::Results;
         app.selected = target - first_row_slot;
     }
 }
@@ -223,6 +231,12 @@ fn opens_chat(card: &AnswerCard) -> bool {
     !matches!(card.state, AnswerState::Ended(AnswerEnd::Failed(_) | AnswerEnd::NoKey))
 }
 
+/// The outline of a capsule, panel or card, from the plain one at `active` 0 to the
+/// accent at 1, when it holds the highlight.
+fn shape_outline(p: &Palette, active: f32) -> Stroke {
+    p.outline(p.hairline.lerp_to_gamma(p.accent.gamma_multiply(0.6), active))
+}
+
 /// One line of text, cut with "…" to fit `max_width`.
 pub fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -> Arc<Galley> {
     let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
@@ -236,7 +250,8 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
     let p = app.palette;
     let query_id = Id::unique("query");
     let focused = ui.memory(|m| m.has_focus(query_id));
-    let outline = p.outline(if focused { p.accent.gamma_multiply(0.6) } else { p.hairline });
+    let active = motion::switch(ui.ctx(), Id::unique("search box active"), focused && app.active_shape == ActiveShape::SearchBox, motion::QUICK);
+    let outline = shape_outline(&p, active);
     let shape = app.glass_shape(rect, SHAPE_RADIUS, outline);
     ui.painter().add(shape);
     ui.painter().text(
@@ -335,9 +350,9 @@ fn results_list(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
         if response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
             app.selected = index;
-            app.answer_selected = false;
+            app.active_shape = ActiveShape::Results;
         }
-        if index == app.selected && !app.answer_selected {
+        if index == app.selected && app.active_shape != ActiveShape::AnswerCard {
             selected_rect = Some(rect);
         }
 
@@ -577,16 +592,15 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
     let opens_chat = opens_chat(card);
     let response = ui.interact(rect, Id::unique("answer-card"), if opens_chat { Sense::click() } else { Sense::hover() });
     if opens_chat && response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
-        app.answer_selected = true;
+        app.active_shape = ActiveShape::AnswerCard;
     }
-    let selected = app.answer_selected;
+    let selected = app.active_shape == ActiveShape::AnswerCard;
     match answer.frame {
         AnswerFrame::Glass => {
-            let outline = p.outline(if selected { p.accent } else { p.hairline });
-            if selected {
-                // Inset by half the outline, so the outline covers the fill's edge.
-                ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same((SHAPE_RADIUS - 1.0) as u8), p.selection);
-            }
+            let active = motion::switch(ui.ctx(), Id::unique("answer card active"), selected, motion::QUICK);
+            let outline = shape_outline(&p, active);
+            // Inset by half the outline, so the outline covers the fill's edge.
+            ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same((SHAPE_RADIUS - 1.0) as u8), p.selection.gamma_multiply(active));
             let shape = app.moving_glass_shape(rect, next_frame, SHAPE_RADIUS, outline);
             ui.painter().add(shape);
         }

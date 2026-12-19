@@ -67,6 +67,26 @@ pub enum View {
 /// reach about half a pixel past a shape, and the window cuts off whatever lies outside it.
 pub const EDGE_MARGIN: f32 = 2.0;
 
+/// Which shape of the search view holds the highlight. It gets the accent outline.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ActiveShape {
+    /// Typing: the highlight is on a result (the first, until moved), which Enter opens.
+    SearchBox,
+    /// The arrow keys or the pointer moved the highlight into the results or pinned tiles.
+    Results,
+    AnswerCard,
+}
+
+impl ActiveShape {
+    fn name(self) -> &'static str {
+        match self {
+            ActiveShape::SearchBox => "search-box",
+            ActiveShape::Results => "results",
+            ActiveShape::AnswerCard => "answer-card",
+        }
+    }
+}
+
 /// How far a view rises into place as it appears, in points.
 const ENTRANCE_RISE: f32 = 8.0;
 /// How faded in a view starts when switched to from another (from nothing on showing).
@@ -258,8 +278,8 @@ pub struct LauncherApp {
     pub results: Vec<ResultItem>,
     /// Highlighted result, or highlighted pinned tile when the query is empty.
     pub selected: usize,
-    /// The answer card is highlighted instead of `selected` (arrow keys reach it).
-    pub answer_selected: bool,
+    /// Which shape holds the highlight, and gets the accent outline.
+    pub active_shape: ActiveShape,
     pub view: View,
     pub settings_page: settings_view::Page,
 
@@ -325,10 +345,9 @@ pub struct LauncherApp {
     pub recording_shortcut: bool,
     /// Why the last shortcut recorded was not used.
     pub recorded_shortcut_problem: Option<&'static str>,
-    /// Pixels to move the window (right, down) at the start of the next frame: down by the
-    /// room above the search box the new layout no longer has, left by half the width it
-    /// gained, so the window stays centred where it was.
-    window_shift: Option<(i32, i32)>,
+    /// Pixels to move the window right at the start of the next frame: left by half the
+    /// width it gained, so it stays centred where it was.
+    window_shift_right: Option<i32>,
     /// How far the settings page is scrolled, as of the last frame that drew it.
     settings_scroll: f32,
     /// The settings page scrolled during this frame (it eases toward a wheel's target).
@@ -408,7 +427,7 @@ impl LauncherApp {
             pin_file_search_pending: false,
             last_search_id: 0,
             recorded_shortcut_problem: None,
-            window_shift: None,
+            window_shift_right: None,
             settings_scroll: 0.0,
             settings_scrolling: false,
             file_hits: Vec::new(),
@@ -419,7 +438,7 @@ impl LauncherApp {
             results_query: String::new(),
             results: Vec::new(),
             selected: 0,
-            answer_selected: false,
+            active_shape: ActiveShape::SearchBox,
             view: View::Search,
             settings_page: settings_view::Page::General,
             visible: false,
@@ -478,7 +497,7 @@ impl LauncherApp {
         self.results_query = String::from("\u{0}"); // forces a recompute
         self.pin_search.clear();
         self.selected = 0;
-        self.answer_selected = false;
+        self.active_shape = ActiveShape::SearchBox;
         self.view = View::Search;
         self.drawn_view = View::Search;
         motion::read_setting();
@@ -493,10 +512,15 @@ impl LauncherApp {
         if let Some(hwnd) = self.hwnd {
             match self.test_mode {
                 Some(test) => window::place_at(hwnd, test.position),
-                None => window::place_on_cursor_monitor(hwnd, (self.space_above_search() * ctx.pixels_per_point()).round() as i32),
+                None => window::place_on_cursor_monitor(hwnd, (search_view::ANSWER_SPACE * ctx.pixels_per_point()).round() as i32),
             }
-            let tallest = (self.answer_room() + search_view::tallest_height(self.config.search.max_results)) * ctx.pixels_per_point();
-            self.brightness_behind = window::brightness_behind(hwnd, tallest.ceil() as i32);
+            // What the shapes can cover: the room above the search box only when the card
+            // goes there.
+            let room = search_view::ANSWER_SPACE;
+            let tallest = search_view::tallest_height(self.config.search.max_results);
+            let (from_top, height) = if self.answers_above_search() { (0.0, room + tallest) } else { (room, tallest + self.answer_room()) };
+            let pixels = |points: f32| (points * ctx.pixels_per_point()).ceil() as i32;
+            self.brightness_behind = window::brightness_behind(hwnd, pixels(from_top), pixels(height));
         }
         self.refresh_palette(ctx);
         // Shown without activating, and focus is then taken by `take_focus_after_showing`
@@ -739,12 +763,11 @@ impl LauncherApp {
         }
     }
 
-    /// Room above the search box for the answer card, in points: kept whether or not an
-    /// answer is showing, so the search box stays where it is when one appears. Only
-    /// when answers go above the search box.
-    pub fn space_above_search(&self) -> f32 {
+    /// Whether the answer card goes in the room above the search box. The room is kept
+    /// whatever the answer settings are, so the window does not move when they change.
+    fn answers_above_search(&self) -> bool {
         let answers = &self.config.answers;
-        if answers.enabled && answers.position == AnswerPosition::AboveSearch { search_view::ANSWER_SPACE } else { 0.0 }
+        answers.enabled && answers.position == AnswerPosition::AboveSearch
     }
 
     /// The most the answer card adds to the window's height, wherever it goes.
@@ -789,7 +812,7 @@ impl LauncherApp {
     fn on_query_changed(&mut self) {
         self.results_query = self.query.clone();
         self.selected = 0;
-        self.answer_selected = false;
+        self.active_shape = ActiveShape::SearchBox;
         self.query_changed_at = Instant::now();
         let question = self.query.trim().to_string();
         if let Some(card) = &self.answer {
@@ -1129,15 +1152,9 @@ impl LauncherApp {
 
     /// Re-applies settings that live outside the config file.
     pub fn settings_changed(&mut self, ctx: &egui::Context, previous: &Config) {
-        let space_above_before = {
-            let answers = &previous.answers;
-            if answers.enabled && answers.position == AnswerPosition::AboveSearch { search_view::ANSWER_SPACE } else { 0.0 }
-        };
-        let space_above_now = self.space_above_search();
         let width_gained = self.config.appearance.width - previous.appearance.width;
-        if space_above_now != space_above_before || width_gained != 0.0 {
-            let pixels = |points: f32| (points * ctx.pixels_per_point()).round() as i32;
-            self.window_shift = Some((pixels(-width_gained / 2.0), pixels(space_above_before - space_above_now)));
+        if width_gained != 0.0 {
+            self.window_shift_right = Some((-width_gained / 2.0 * ctx.pixels_per_point()).round() as i32);
             ctx.request_repaint();
         }
         let config = &self.config;
@@ -1417,7 +1434,7 @@ impl LauncherApp {
             }
         };
         format!(
-            "visible={} view={view} query={:?} results={} pinned={} selected={} file_search={file_search} answer={answer} chat={chat} \
+            "visible={} view={view} query={:?} results={} pinned={} selected={} active_shape={} file_search={file_search} answer={answer} chat={chat} \
              waiting_for={:?} launch_with={} recording_shortcut={} shortcut_problem={:?} pin_search={:?} pin_search_results={:?} pinned_names={:?} \
              theme={} brightness_behind={behind} tint_opacity={:.2} \
              window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
@@ -1425,7 +1442,8 @@ impl LauncherApp {
             self.query,
             self.results.len(),
             self.config.pinned.len(),
-            if self.answer_selected { "answer-card".to_string() } else { self.selected.to_string() },
+            if self.active_shape == ActiveShape::AnswerCard { "answer-card".to_string() } else { self.selected.to_string() },
+            self.active_shape.name(),
             self.waiting_for,
             self.config.hotkeys.launch_with,
             if self.recording_shortcut { "yes" } else { "no" },
@@ -1510,12 +1528,12 @@ impl LauncherApp {
         self.glass_shapes.clear();
         let mut actions = Vec::new();
         self.settings_scrolling = false;
-        if let (Some((right, down)), Some(hwnd)) = (self.window_shift.take(), self.hwnd) {
+        if let (Some(right), Some(hwnd)) = (self.window_shift_right.take(), self.hwnd) {
             let (x, y, _, _) = window::screen_rect(hwnd);
-            window::place_at(hwnd, (x + right, y + down));
+            window::place_at(hwnd, (x + right, y));
         }
         let content_area = ui.max_rect().shrink(EDGE_MARGIN).translate(egui::vec2(0.0, rise));
-        let answer_space = self.space_above_search();
+        let answer_space = search_view::ANSWER_SPACE;
         let view_area = content_area.with_min_y(content_area.top() + answer_space);
         let answer_area = content_area.with_max_y(view_area.top());
         let view_height: ViewHeight = ui
@@ -1525,7 +1543,7 @@ impl LauncherApp {
                 View::Chat => chat_view::draw(self, ui, &mut actions),
             })
             .inner;
-        if self.view == View::Search && answer_space > 0.0 {
+        if self.view == View::Search && self.answers_above_search() {
             ui.scope_builder(egui::UiBuilder::new().max_rect(answer_area), |ui| search_view::answer_above_search(self, ui, &mut actions));
         }
         self.update_window_shape(&ctx);

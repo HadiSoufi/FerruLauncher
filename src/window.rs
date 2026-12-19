@@ -429,10 +429,12 @@ pub struct BrightnessBehind {
 /// glass's blur size, so a cell's mean is close to what the glass shows there.
 const BRIGHTNESS_CELL_PIXELS: i32 = 40;
 
-/// Reads the screen below the window's top edge, `height` pixels down (cut off at the
-/// bottom of its monitor). The launcher must be hidden, or it would read itself.
-pub fn brightness_behind(hwnd: HWND, height: i32) -> Option<BrightnessBehind> {
-    let (left, top, width, _) = screen_rect(hwnd);
+/// Reads the screen behind the window from `from_top` pixels below its top edge,
+/// `height` pixels down (cut off at the bottom of its monitor). The launcher must be
+/// hidden, or it would read itself.
+pub fn brightness_behind(hwnd: HWND, from_top: i32, height: i32) -> Option<BrightnessBehind> {
+    let (left, window_top, width, _) = screen_rect(hwnd);
+    let top = window_top + from_top;
     let monitor_bottom = unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
