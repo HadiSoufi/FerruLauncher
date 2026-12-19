@@ -291,7 +291,7 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
     let everything_problem = app.everything_problem.as_ref().map(|problem| format!("{problem}; using Windows Search"));
     let search = &mut app.config.search;
     card(ui, p, |rows| {
-        rows.row("Rows shown", Some("The list scrolls to the rest"), |ui| {
+        rows.row("Results per page", None, |ui| {
             let mut rows_shown = search.rows_shown as f32;
             slider(ui, p, &mut rows_shown, 3.0..=20.0, 1.0, |value| format!("{value:.0}"));
             search.rows_shown = rows_shown as usize;
@@ -348,7 +348,7 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             toggle(ui, p, &mut answers.enabled);
         });
         rows.shown_when(answers.enabled, |rows| {
-            rows.row("Ask automatically", Some("When a search looks like a question; Tab asks for any search"), |ui| {
+            rows.row("Ask automatically", Some("Answer questions as you type. Press Tab to ask about anything"), |ui| {
                 toggle(ui, p, &mut answers.ask_automatically);
             });
             rows.block("Position", None, |ui| {
