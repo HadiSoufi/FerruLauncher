@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     answers::MODEL_NAME,
+    config::LaunchTarget,
     config::{AnswerPosition, Backdrop, data_dir},
     hotkey,
     shortcut::Shortcut,
@@ -30,8 +31,6 @@ const HEADER_HEIGHT: f32 = 44.0;
 const NAV_ROW_HEIGHT: f32 = 36.0;
 /// Cards and sidebar rows: concentric with the page's corners.
 const CARD_RADIUS: u8 = (SHAPE_RADIUS - PADDING) as u8;
-/// Corners of a dragged pin's row where they do not meet the card's corners.
-const DRAGGED_ROW_RADIUS: u8 = 6;
 /// Inside a card row, around its text and control.
 const ROW_PADDING: egui::Vec2 = egui::Vec2::new(16.0, 11.0);
 /// Between a row's text and its control.
@@ -324,20 +323,20 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
             ui.add(egui::Slider::new(&mut search.rows_shown, 3..=20));
         });
     });
-    card(ui, p, |rows| {
-        let warning = everything_problem.as_deref().filter(|_| search.everything_enabled);
-        rows.row_with_warning("Everything", Some("Windows Search is used when it is off"), warning, |ui| {
-            toggle(ui, p, &mut search.everything_enabled);
-        });
-        rows.shown_when(search.everything_enabled, |rows| {
-            rows.row("Everything instance", None, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
+    section(ui, p, "Integrations", |ui| {
+        card(ui, p, |rows| {
+            let warning = everything_problem.as_deref().filter(|_| search.everything_enabled);
+            rows.row_with_warning("Everything Search", None, warning, |ui| {
+                toggle(ui, p, &mut search.everything_enabled);
             });
-        });
-    });
-    card(ui, p, |rows| {
-        rows.row("Steam", Some("List installed games"), |ui| {
-            toggle(ui, p, &mut search.steam_enabled);
+            rows.shown_when(search.everything_enabled, |rows| {
+                rows.row("Everything instance", None, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
+                });
+            });
+            rows.row("Steam Library", None, |ui| {
+                toggle(ui, p, &mut search.steam_enabled);
+            });
         });
     });
     card(ui, p, |rows| {
@@ -431,77 +430,141 @@ fn answers_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     }));
 }
 
+/// A pin being dragged, and how far below its row's top the pointer took hold of it.
+pub struct DraggedPin {
+    pub target: LaunchTarget,
+    grab: f32,
+}
+
 fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = app.palette;
     pin_search(app, ui, actions);
     let pins = app.config.pinned.clone();
     let shown: Vec<(Option<TextureId>, String)> =
         pins.iter().map(|pin| (app.icons.get(&pin.target).map(|t| t.id()), app.pin_as_result(pin, &[]).subtitle)).collect();
-    let dragged = app.dragged_pin.clone();
+    let pointer = ui.input(|i| i.pointer.primary_down().then_some(i.pointer.interact_pos()).flatten());
+    if pointer.is_none() {
+        app.dragged_pin = None;
+    }
     let mut unpin = None;
-    let mut drag_started = None;
-    // Each row's vertical extent, for finding the row under the pointer.
-    let mut row_spans = Vec::with_capacity(pins.len());
+    let mut moved = None;
     card(ui, p, |rows| {
         rows.shown_when(true, |rows| {
             if pins.is_empty() {
                 rows.row("No pins", Some("Search above, or press Ctrl+P on a search result"), |_| {});
+                return;
             }
-            for (index, (pin, (icon, location))) in pins.iter().zip(&shown).enumerate() {
-                let backdrop = rows.ui.painter().add(egui::Shape::Noop);
-                let laid_out = rows.item(*icon, &pin.name, Detail::Path(location), |ui| {
+            let ctx = rows.ui.ctx().clone();
+            let height_id = rows.id.with("pin row height");
+            let row_height: f32 = ctx.data(|d| d.get_temp(height_id)).unwrap_or(56.0);
+            let pitch = row_height + 1.0;
+            let width = rows.ui.available_width();
+            let (list, _) = rows.ui.allocate_exact_size(vec2(width, pitch * pins.len() as f32 - 1.0), Sense::hover());
+            let last = pins.len() - 1;
+            let lifts: Vec<f32> = pins
+                .iter()
+                .map(|pin| {
+                    let dragged = app.dragged_pin.as_ref().is_some_and(|d| d.target == pin.target);
+                    motion::switch(&ctx, Id::unique(("pin lifted", &pin.target)), dragged, motion::QUICK)
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..pins.len()).collect();
+            order.sort_by(|a, b| lifts[*a].total_cmp(&lifts[*b]));
+            for index in order {
+                let (pin, (icon, location), lift) = (&pins[index], &shown[index], lifts[index]);
+                let top_id = Id::unique(("pin row top", &pin.target));
+                let slot_top = list.top() + index as f32 * pitch;
+                let dragged = app.dragged_pin.as_ref().filter(|d| d.target == pin.target);
+                let top = match (dragged, pointer) {
+                    (Some(dragged), Some(pointer)) => {
+                        let top = (pointer.y - dragged.grab).clamp(list.top(), list.bottom() - row_height);
+                        motion::set(&ctx, top_id, top);
+                        let over = ((top + row_height / 2.0 - list.top()) / pitch).floor().clamp(0.0, last as f32) as usize;
+                        if over != index {
+                            moved = Some((index, over));
+                        }
+                        top
+                    }
+                    _ => motion::ease(&ctx, top_id, slot_top, motion::NORMAL),
+                };
+                let rect = Rect::from_min_size(pos2(list.left(), top), vec2(width, row_height));
+                let painter = rows.ui.painter().clone();
+                if index > 0 && lift == 0.0 {
+                    painter.hline(list.x_range(), top - 0.5, Stroke::new(1.0, p.hairline));
+                }
+                let backdrop = painter.add(egui::Shape::Noop);
+                let mut row_ui = rows.ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
+                let mut cell = Rows { ui: &mut row_ui, p, id: rows.id, count: 0 };
+                let laid_out = cell.item(*icon, &pin.name, Detail::Path(location), |ui| {
                     let unpin_button = egui::Button::new(egui::RichText::new(glyph::UNPIN).font(theme::icon(12.0)));
                     if ui.add(unpin_button).on_hover_text("Unpin").clicked() {
                         unpin = Some(pin.target.clone());
                     }
                 });
-                let grab_area = laid_out.row.with_max_x(laid_out.control.left() - ROW_GAP / 2.0);
-                let response = rows.ui.interact(grab_area, Id::unique(("pinned row", &pin.target)), Sense::drag());
-                if response.drag_started() {
-                    drag_started = Some(pin.target.clone());
+                if (laid_out.row.height() - row_height).abs() > 0.5 {
+                    ctx.data_mut(|d| d.insert_temp(height_id, laid_out.row.height()));
+                    ctx.request_discard("a pinned row changed height");
                 }
+                let grab_area = rect.with_max_x(laid_out.control.left() - ROW_GAP / 2.0);
+                let response = row_ui.interact(grab_area, Id::unique(("pinned row", &pin.target)), Sense::drag());
+                if response.drag_started()
+                    && let Some(pointer) = pointer
+                {
+                    app.dragged_pin = Some(DraggedPin { target: pin.target.clone(), grab: pointer.y - top });
+                }
+                let hover = motion::switch(&ctx, response.id.with("hover"), row_ui.rect_contains_pointer(rect), motion::QUICK);
                 response.on_hover_cursor(egui::CursorIcon::Grab);
-                if dragged.as_ref() == Some(&pin.target) {
-                    // The first and last rows' outer corners are the card's own.
-                    let top = if index == 0 { CARD_RADIUS } else { DRAGGED_ROW_RADIUS };
-                    let bottom = if index + 1 == pins.len() { CARD_RADIUS } else { DRAGGED_ROW_RADIUS };
-                    let radius = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
-                    rows.ui.painter().set(
-                        backdrop,
-                        egui::Shape::Vec(vec![
-                            egui::Shape::rect_filled(laid_out.row, radius, p.selection),
-                            egui::Shape::rect_stroke(laid_out.row, radius, Stroke::new(1.0, p.accent), StrokeKind::Inside),
-                        ]),
-                    );
-                }
-                row_spans.push(laid_out.row.y_range());
+                painter.set(backdrop, pin_row_backdrop(p, rect, index == 0, index == last, hover, lift));
             }
         })
     });
+    if app.dragged_pin.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    if let Some((from, to)) = moved {
+        let pin = app.config.pinned.remove(from);
+        app.config.pinned.insert(to, pin);
+    }
     if let Some(target) = unpin {
         app.config.pinned.retain(|pin| pin.target != target);
     }
-    if drag_started.is_some() {
-        app.dragged_pin = drag_started;
-    }
-    // While a pin is dragged, it moves to the row under the pointer, and the list is
-    // saved as it changes.
-    if let Some(target) = app.dragged_pin.clone() {
-        match ui.input(|i| i.pointer.primary_down().then_some(i.pointer.interact_pos()).flatten()) {
-            Some(pointer) if !row_spans.is_empty() => {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                let over = row_spans.iter().position(|span| pointer.y < span.max).unwrap_or(row_spans.len() - 1);
-                let from = app.config.pinned.iter().position(|pin| pin.target == target);
-                if let Some(from) = from
-                    && from != over
-                {
-                    let pin = app.config.pinned.remove(from);
-                    app.config.pinned.insert(over, pin);
-                }
-            }
-            _ => app.dragged_pin = None,
-        }
-    }
+}
+
+/// A pinned row's hover fill, or, as it is lifted to be dragged, a raised tile with a
+/// shadow and the accent outline. In place, its outer corners are the card's.
+fn pin_row_backdrop(p: theme::Palette, rect: Rect, first: bool, last: bool, hover: f32, lift: f32) -> egui::Shape {
+    let in_place = |at_card_corner: bool| if at_card_corner { f32::from(CARD_RADIUS) } else { 0.0 };
+    let corner = |at_card_corner: bool| egui::lerp(in_place(at_card_corner)..=f32::from(CARD_RADIUS), lift).round() as u8;
+    let (top, bottom) = (corner(first), corner(last));
+    let radius = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
+    let raised = rect.expand2(vec2(3.0 * lift, 0.0));
+    let shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha((90.0 * lift) as u8) };
+    egui::Shape::Vec(vec![
+        shadow.as_shape(raised, radius).into(),
+        egui::Shape::rect_filled(raised, radius, opaque(p.tint).gamma_multiply(lift)),
+        egui::Shape::rect_filled(raised, radius, p.surface.gamma_multiply(lift)),
+        egui::Shape::rect_filled(raised, radius, p.surface_hover.gamma_multiply(hover * (1.0 - lift))),
+        egui::Shape::rect_filled(raised, radius, p.selection.gamma_multiply(lift)),
+        egui::Shape::rect_stroke(raised, radius, Stroke::new(1.0, p.accent.gamma_multiply(lift)), StrokeKind::Inside),
+    ])
+}
+
+fn opaque(colour: Color32) -> Color32 {
+    let [r, g, b, _] = colour.to_srgba_unmultiplied();
+    Color32::from_rgb(r, g, b)
+}
+
+/// Settings under a heading.
+fn section(ui: &mut Ui, p: theme::Palette, title: &str, contents: impl FnOnce(&mut Ui)) {
+    ui.add_space(4.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(title).font(theme::semibold(13.0)).color(p.text_muted));
+        });
+        contents(ui);
+    });
 }
 
 /// A search box for apps, games, files and folders to pin, with the main search's results

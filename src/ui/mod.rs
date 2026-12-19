@@ -342,7 +342,7 @@ pub struct LauncherApp {
     /// The highlighted row of the Pinned page's search.
     pub pin_search_selected: usize,
     /// The pin being dragged on the Pinned settings page.
-    pub dragged_pin: Option<LaunchTarget>,
+    pub dragged_pin: Option<settings_view::DraggedPin>,
     pub pin_search_results: Vec<ResultItem>,
     pin_file_hits: Vec<FileHit>,
     /// The Everything search for `pin_search`, and whether its answer is still to come.
@@ -1468,7 +1468,7 @@ impl LauncherApp {
         let dragged_pin = self
             .dragged_pin
             .as_ref()
-            .and_then(|target| self.config.pinned.iter().find(|p| &p.target == target))
+            .and_then(|dragged| self.config.pinned.iter().find(|p| p.target == dragged.target))
             .map_or("none", |p| p.name.as_str());
         let behind = match self.brightness_behind {
             Some(b) => format!("{:.0}..{:.0}", b.darkest, b.brightest),
