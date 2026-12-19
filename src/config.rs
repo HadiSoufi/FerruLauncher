@@ -218,7 +218,7 @@ pub fn data_dir() -> PathBuf {
     base.join("Launcher")
 }
 
-fn config_path() -> PathBuf {
+pub fn config_path() -> PathBuf {
     data_dir().join("config.toml")
 }
 
@@ -244,6 +244,16 @@ impl Config {
 
     pub fn is_pinned(&self, target: &LaunchTarget) -> bool {
         self.pinned.iter().any(|p| &p.target == target)
+    }
+
+    /// Moves the pin at `from` to `to`; false when either is not a pin's place.
+    pub fn move_pin(&mut self, from: usize, to: usize) -> bool {
+        if from.max(to) >= self.pinned.len() {
+            return false;
+        }
+        let pin = self.pinned.remove(from);
+        self.pinned.insert(to, pin);
+        true
     }
 
     /// Pins the item, or unpins it if it is already pinned.

@@ -2,36 +2,132 @@
 //! bottom, and a reply box under them.
 
 use super::{
-    Action, AnswerState, LauncherApp, ViewHeight, motion,
+    Action, AnswerCard, AnswerState, LauncherApp, ViewHeight, motion,
     search_view::reply_text,
     theme,
     theme::glyph,
     widgets::{self, PAGE_HEADER_HEIGHT, PAGE_HEIGHT, icon_button},
 };
-use crate::answers::{AnswerEnd, MODEL_NAME, Speaker};
-use eframe::egui::{self, Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2};
+use crate::answers::{AnswerEnd, MODEL_NAME, Speaker, Turn};
+use eframe::egui::{self, Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 
 const REPLY_BOX_HEIGHT: f32 = 44.0;
 /// Your messages are at most this share of the page's width.
 const YOUR_MESSAGE_WIDTH: f32 = 0.78;
 const MESSAGE_RADIUS: u8 = 14;
 
+/// A chat with Claude that began with the answer card's question and answer.
+pub struct Chat {
+    pub messages: Vec<ChatMessage>,
+    /// What is typed in the reply box.
+    pub draft: String,
+    /// Moves keyboard focus to the reply box on the next frame.
+    pub focus_draft: bool,
+}
+
+pub struct ChatMessage {
+    pub speaker: Speaker,
+    pub text: String,
+    /// Always ended for your messages.
+    pub state: AnswerState,
+    /// The request Claude's message comes from.
+    request_id: u64,
+}
+
+impl ChatMessage {
+    fn yours(text: String) -> Self {
+        Self { speaker: Speaker::You, text, state: AnswerState::Ended(AnswerEnd::Complete), request_id: 0 }
+    }
+
+    /// A reply from Claude that arrived, in full or cut off.
+    fn is_reply(&self) -> bool {
+        self.speaker == Speaker::Claude
+            && matches!(self.state, AnswerState::Ended(AnswerEnd::Complete | AnswerEnd::CutOff))
+            && !self.text.trim().is_empty()
+    }
+}
+
+impl Chat {
+    pub fn from_card(card: &AnswerCard) -> Self {
+        let answer = ChatMessage { speaker: Speaker::Claude, text: card.text.clone(), state: card.state.clone(), request_id: card.request_id };
+        Self { messages: vec![ChatMessage::yours(card.question.clone()), answer], draft: String::new(), focus_draft: true }
+    }
+
+    pub fn began_with(&self, question: &str) -> bool {
+        self.messages.first().is_some_and(|m| m.text == question)
+    }
+
+    pub fn reply_arriving(&self) -> bool {
+        self.messages.last().is_some_and(|m| m.speaker == Speaker::Claude && !matches!(m.state, AnswerState::Ended(_)))
+    }
+
+    pub fn message_from_request(&mut self, id: u64) -> Option<&mut ChatMessage> {
+        self.messages.iter_mut().find(|m| m.speaker == Speaker::Claude && m.request_id == id)
+    }
+
+    /// Ends a reply still arriving: cut off where it got to, or failed if nothing came.
+    pub fn stop_reply(&mut self) {
+        let Some(message) = self.messages.last_mut().filter(|m| !matches!(m.state, AnswerState::Ended(_))) else { return };
+        message.state = AnswerState::Ended(if message.text.trim().is_empty() {
+            AnswerEnd::Failed("Stopped when the launcher closed.".into())
+        } else {
+            AnswerEnd::CutOff
+        });
+    }
+
+    /// Sends the reply box: adds it to the chat, and Claude's reply to come, from the
+    /// request `ask` makes of the conversation.
+    pub fn send_draft(&mut self, ask: impl FnOnce(Vec<Turn>) -> u64) {
+        let text = self.draft.trim().to_string();
+        if text.is_empty() || self.reply_arriving() {
+            return;
+        }
+        self.draft.clear();
+        self.focus_draft = true;
+        self.messages.push(ChatMessage::yours(text));
+        let request_id = ask(self.conversation());
+        self.messages.push(ChatMessage { speaker: Speaker::Claude, text: String::new(), state: AnswerState::Waiting, request_id });
+    }
+
+    /// Every exchange Claude answered, and your last message. An exchange whose reply
+    /// failed or was declined is left out, so yours and Claude's messages alternate.
+    fn conversation(&self) -> Vec<Turn> {
+        let mut turns = Vec::new();
+        let mut unanswered: Option<&ChatMessage> = None;
+        for message in &self.messages {
+            match message.speaker {
+                Speaker::You => unanswered = Some(message),
+                Speaker::Claude => {
+                    if let (Some(yours), true) = (unanswered.take(), message.is_reply()) {
+                        turns.push(Turn { speaker: Speaker::You, text: yours.text.clone() });
+                        turns.push(Turn { speaker: Speaker::Claude, text: message.text.trim().to_string() });
+                    }
+                }
+            }
+        }
+        if let Some(yours) = unanswered {
+            turns.push(Turn { speaker: Speaker::You, text: yours.text.clone() });
+        }
+        turns
+    }
+}
+
 /// Draws the chat view and returns its height.
 pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> ViewHeight {
     let inner = widgets::page(app, ui);
     let p = app.palette;
     if ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        actions.push(Action::CloseChat);
+        actions.push(Action::BackToSearch);
     }
     let Some(chat) = app.chat.as_mut() else {
-        actions.push(Action::CloseChat);
+        actions.push(Action::BackToSearch);
         return ViewHeight::fixed(PAGE_HEIGHT);
     };
     let ctx = ui.ctx().clone();
     let messages_when_opened = app.chat_messages_when_opened;
 
     if widgets::page_header(ui, p, inner, MODEL_NAME, "Back to search") {
-        actions.push(Action::CloseChat);
+        actions.push(Action::BackToSearch);
     }
 
     let reply_box = Rect::from_min_max(pos2(inner.left(), inner.bottom() - REPLY_BOX_HEIGHT), inner.max);
@@ -47,7 +143,6 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
             let your_width = ui.available_width() * YOUR_MESSAGE_WIDTH;
             let base_opacity = ui.opacity();
             for (index, message) in chat.messages.iter().enumerate() {
-                // Messages sent or received while the chat is open fade in.
                 let opacity = if index < messages_when_opened {
                     1.0
                 } else {
@@ -73,9 +168,7 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.add(egui::Label::new(egui::RichText::new(text).color(colour)).wrap());
-                            let has_reply = matches!(message.state, AnswerState::Ended(AnswerEnd::Complete | AnswerEnd::CutOff))
-                                && !message.text.trim().is_empty();
-                            if has_reply && icon_button(ui, p, glyph::COPY, "Copy").clicked() {
+                            if message.is_reply() && icon_button(ui, p, glyph::COPY, "Copy").clicked() {
                                 actions.push(Action::CopyText(message.text.trim().to_string()));
                             }
                         });
@@ -103,24 +196,13 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
 
     let text_rect = Rect::from_min_max(pos2(reply_box.left() + 18.0, reply_box.top()), pos2(send_rect.left() - 8.0, reply_box.bottom()));
     let hint = if arriving { "Claude is replying\u{2026}" } else { "Reply to Claude" };
-    let field = ui.put(
-        text_rect,
-        TextEdit::singleline(&mut chat.draft)
-            .id(draft_id)
-            .frame(egui::Frame::NONE)
-            .font(theme::text(15.0))
-            .text_color(p.text)
-            .hint_text(egui::RichText::new(hint).color(p.text_faint).font(theme::text(15.0)))
-            .align(Align2::LEFT_CENTER)
-            .desired_width(text_rect.width()),
-    );
+    let field = ui.put(text_rect, widgets::bare_field(&mut chat.draft, draft_id, p, 15.0, hint, text_rect.width()));
     if chat.focus_draft {
         field.request_focus();
         chat.focus_draft = false;
     }
-    let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let submitted = widgets::submitted(ui, &field);
     if submitted {
-        // Enter takes focus off a one-line field; it goes back for the next message.
         chat.focus_draft = true;
     }
     if (submitted || send.clicked()) && can_send {

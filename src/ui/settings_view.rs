@@ -2,7 +2,7 @@
 //! right, in cards of rows. Every change is saved and applied as soon as it is made.
 
 use super::{
-    Action, LauncherApp, PIN_SEARCH_ROWS_SHOWN, ViewHeight, motion,
+    Action, LauncherApp, ViewHeight, motion, search,
     search_view::{self, SHAPE_RADIUS},
     theme,
     theme::glyph,
@@ -10,8 +10,7 @@ use super::{
 };
 use crate::{
     answers::MODEL_NAME,
-    config::LaunchTarget,
-    config::{AnswerPosition, Backdrop, data_dir},
+    config::{AnswerPosition, Backdrop, LaunchTarget, config_path},
     hotkey,
     shortcut::Shortcut,
 };
@@ -35,6 +34,8 @@ const ROW_MIN_CONTENT_HEIGHT: f32 = 30.0;
 /// How far a page's contents slide as it appears, in points: up when moving down the
 /// list of pages, down when moving up it.
 const PAGE_SLIDE: f32 = 12.0;
+/// Rows the Pinned page's search shows at once, at most.
+const PIN_SEARCH_ROWS_SHOWN: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -94,8 +95,7 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
         )
     });
     if escape {
-        // While recording, the keyboard hook keeps Esc from egui; this covers test mode.
-        actions.push(if app.recording_shortcut { Action::StopRecordingShortcut } else { Action::CloseSettings });
+        actions.push(if app.recording_shortcut { Action::StopRecordingShortcut } else { Action::BackToSearch });
     }
     let index = Page::ALL.iter().position(|p| *p == app.settings_page).unwrap_or(0);
     if next_page {
@@ -168,7 +168,7 @@ fn page_entrance(ctx: &egui::Context, page: Page) -> (f32, f32) {
 fn draw_sidebar(app: &mut LauncherApp, ui: &mut Ui, sidebar: Rect, actions: &mut Vec<Action>) {
     let p = app.palette;
     if widgets::page_header(ui, p, sidebar, "Settings", "Back") {
-        actions.push(Action::CloseSettings);
+        actions.push(Action::BackToSearch);
     }
 
     let highlight = ui.painter().add(egui::Shape::Noop);
@@ -196,13 +196,7 @@ fn draw_sidebar(app: &mut LauncherApp, ui: &mut Ui, sidebar: Rect, actions: &mut
     if let Some(target) = selected_rect {
         let top = motion::ease(&ctx, Id::unique("settings page highlight"), target.top(), motion::QUICK);
         let rect = Rect::from_min_size(pos2(target.left(), top), target.size());
-        ui.painter().set(
-            highlight,
-            egui::Shape::Vec(vec![
-                egui::Shape::rect_filled(rect, CornerRadius::same(CARD_RADIUS), p.selection),
-                widgets::accent_bar(p, rect, 1.5, 16.0, target.top() - top),
-            ]),
-        );
+        ui.painter().set(highlight, widgets::highlight(p, rect, CARD_RADIUS, target.top() - top));
     }
 }
 
@@ -240,7 +234,7 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             toggle(ui, p, &mut config.behaviour.start_with_windows);
         });
     });
-    let file = data_dir().join("config.toml").display().to_string();
+    let file = config_path().display().to_string();
     card(ui, p, |rows| {
         rows.row("Settings file", Detail::Path(&file), |ui| {
             if button(ui, p, "Show in folder").clicked() {
@@ -278,8 +272,7 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
     });
     card(ui, p, |rows| {
         rows.row("Window width", None, |ui| {
-            // Applied when the slider is let go: resizing the window moves the slider
-            // under the pointer.
+            // Applied when the slider is let go, since the window resizing moves the slider.
             let dragged_width_id = Id::unique("window width being dragged");
             let mut width = ui.data(|d| d.get_temp(dragged_width_id)).unwrap_or(appearance.width);
             let slider = slider(ui, p, &mut width, 520.0..=1000.0, 10.0, |value| format!("{value:.0}"));
@@ -321,7 +314,7 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
         });
     });
     card(ui, p, |rows| {
-        rows.shown_when(true, |rows| {
+        rows.eased(|rows| {
             rows.block("Excluded folders", None, |ui| {
                 if let Some(path) = widgets::field_with_button(ui, p, Id::unique("new excluded folder"), "Folder path", false, "Add") {
                     search.excluded_paths.insert(0, path);
@@ -398,17 +391,16 @@ pub struct DraggedPin {
 fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = app.palette;
     pin_search(app, ui, actions);
-    let pins = app.config.pinned.clone();
-    let shown: Vec<(Option<TextureId>, String)> =
-        pins.iter().map(|pin| (app.icons.get(&pin.target).map(|t| t.id()), app.pin_as_result(pin, &[]).subtitle)).collect();
+    let pins = &app.config.pinned;
     let pointer = ui.input(|i| i.pointer.primary_down().then_some(i.pointer.interact_pos()).flatten());
+    let dragged_pin = &mut app.dragged_pin;
     if pointer.is_none() {
-        app.dragged_pin = None;
+        *dragged_pin = None;
     }
     let mut unpin = None;
     let mut moved = None;
     card(ui, p, |rows| {
-        rows.shown_when(true, |rows| {
+        rows.eased(|rows| {
             if pins.is_empty() {
                 rows.row("No pins", Some("Search above, or press Ctrl+P on a search result"), |_| {});
                 return;
@@ -423,17 +415,17 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             let lifts: Vec<f32> = pins
                 .iter()
                 .map(|pin| {
-                    let dragged = app.dragged_pin.as_ref().is_some_and(|d| d.target == pin.target);
+                    let dragged = dragged_pin.as_ref().is_some_and(|d| d.target == pin.target);
                     motion::switch(&ctx, Id::unique(("pin lifted", &pin.target)), dragged, motion::QUICK)
                 })
                 .collect();
             let mut order: Vec<usize> = (0..pins.len()).collect();
             order.sort_by(|a, b| lifts[*a].total_cmp(&lifts[*b]));
             for index in order {
-                let (pin, (icon, location), lift) = (&pins[index], &shown[index], lifts[index]);
+                let (pin, lift) = (&pins[index], lifts[index]);
                 let top_id = Id::unique(("pin row top", &pin.target));
                 let slot_top = list.top() + index as f32 * pitch;
-                let dragged = app.dragged_pin.as_ref().filter(|d| d.target == pin.target);
+                let dragged = dragged_pin.as_ref().filter(|d| d.target == pin.target);
                 let top = match (dragged, pointer) {
                     (Some(dragged), Some(pointer)) => {
                         let top = (pointer.y - dragged.grab).clamp(list.top(), list.bottom() - row_height);
@@ -454,7 +446,8 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 let backdrop = painter.add(egui::Shape::Noop);
                 let mut row_ui = rows.ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
                 let mut cell = Rows { ui: &mut row_ui, p, id: rows.id, count: 0 };
-                let laid_out = cell.item(*icon, &pin.name, Detail::Path(location), |ui| {
+                let location = search::location(&pin.target, &app.apps);
+                let laid_out = cell.item(app.icons.get(&pin.target), &pin.name, Detail::Path(&location), |ui| {
                     if icon_button(ui, p, glyph::UNPIN, "Unpin").clicked() {
                         unpin = Some(pin.target.clone());
                     }
@@ -468,7 +461,7 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 if response.drag_started()
                     && let Some(pointer) = pointer
                 {
-                    app.dragged_pin = Some(DraggedPin { target: pin.target.clone(), grab: pointer.y - top });
+                    *dragged_pin = Some(DraggedPin { target: pin.target.clone(), grab: pointer.y - top });
                 }
                 let hover = motion::switch(&ctx, response.id.with("hover"), row_ui.rect_contains_pointer(rect), motion::QUICK);
                 response.on_hover_cursor(egui::CursorIcon::Grab);
@@ -480,8 +473,7 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     if let Some((from, to)) = moved {
-        let pin = app.config.pinned.remove(from);
-        app.config.pinned.insert(to, pin);
+        app.config.move_pin(from, to);
     }
     if let Some(target) = unpin {
         app.config.pinned.retain(|pin| pin.target != target);
@@ -532,14 +524,14 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     const FIELD_HEIGHT: f32 = 40.0;
     let p = app.palette;
     let field_id = Id::unique("pin-search");
-    let searching = !app.pin_search.trim().is_empty();
-    let result_count = app.pin_search_results.len();
+    let searching = !app.pin_search.is_empty();
+    let result_count = app.pin_search.results.len();
     if searching && result_count > 0 && ui.memory(|m| m.has_focus(field_id)) {
         let (down, up) = ui.input_mut(|i| {
             (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
         });
         let step = isize::from(down) - isize::from(up);
-        app.pin_search_selected = (app.pin_search_selected as isize + step).rem_euclid(result_count as isize) as usize;
+        app.pin_search.selected = (app.pin_search.selected as isize + step).rem_euclid(result_count as isize) as usize;
     }
     card(ui, p, |rows| {
         let ui = &mut *rows.ui;
@@ -547,38 +539,26 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         let glyph_at = pos2(field_rect.left() + ROW_PADDING.x + 7.0, field_rect.center().y);
         ui.painter().text(glyph_at, Align2::CENTER_CENTER, glyph::SEARCH, theme::icon(14.0), p.text_muted);
         let text_rect = field_rect.with_min_x(field_rect.left() + ROW_PADDING.x + 26.0).with_max_x(field_rect.right() - ROW_PADDING.x);
-        let field = ui.put(
-            text_rect,
-            egui::TextEdit::singleline(&mut app.pin_search)
-                .id(field_id)
-                .frame(egui::Frame::NONE)
-                .font(theme::text(14.0))
-                .text_color(p.text)
-                .hint_text(egui::RichText::new("Search apps, games and files to pin").color(p.text_faint))
-                .align(Align2::LEFT_CENTER)
-                .desired_width(text_rect.width()),
-        );
-        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            if let Some(item) = app.pin_search_results.get(app.pin_search_selected) {
+        let hint = "Search apps, games and files to pin";
+        let field = ui.put(text_rect, widgets::bare_field(&mut app.pin_search.text, field_id, p, 14.0, hint, text_rect.width()));
+        if widgets::submitted(ui, &field) {
+            if let Some(item) = app.pin_search.results.get(app.pin_search.selected) {
                 actions.push(search_view::RowAction::TogglePin.action(item));
             }
             field.request_focus();
         }
         rows.count = 1;
         rows.shown_when(searching, |rows| {
-            if app.pin_search_results.is_empty() {
+            if app.pin_search.results.is_empty() {
                 rows.row("No results", None, |_| {});
                 return;
             }
             rows.divider();
             let ui = &mut *rows.ui;
-            let results = std::mem::take(&mut app.pin_search_results);
-            let query = app.pin_search.clone();
             let list = search_view::ResultList {
                 id: Id::unique("pin search results"),
-                query: &query,
-                items: &results,
-                selected: Some(app.pin_search_selected),
+                search: &app.pin_search,
+                selected: Some(app.pin_search.selected),
                 rows_shown: PIN_SEARCH_ROWS_SHOWN.min(app.config.search.rows_shown),
                 on_click: search_view::RowAction::TogglePin,
             };
@@ -588,9 +568,8 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 .show(ui, |ui| search_view::result_list(app, ui, list, actions))
                 .inner;
             ui.add_space(4.0);
-            app.pin_search_results = results;
             if let Some(index) = pointed_at {
-                app.pin_search_selected = index;
+                app.pin_search.selected = index;
             }
             rows.count += 1;
         });
@@ -673,6 +652,11 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
+    /// Rows whose height eases to a new one when it changes.
+    fn eased(&mut self, rows: impl FnOnce(&mut Rows)) {
+        self.shown_when(true, rows);
+    }
+
     /// Rows that apply only while `shown`, such as settings that depend on the one above
     /// them being on. They fold away when it turns false.
     fn shown_when(&mut self, shown: bool, rows: impl FnOnce(&mut Rows)) {
@@ -775,8 +759,6 @@ impl Rows<'_> {
         control(&mut control_ui);
         let used = control_ui.min_rect().width();
         if (used - control_width).abs() > 0.5 {
-            // The text was wrapped to the old width; this pass is not shown, and the next
-            // one wraps it to the new width.
             ui.data_mut(|d| d.insert_temp(control_width_id, used));
             ui.ctx().request_discard("a settings row's control changed width");
             ui.ctx().request_repaint();

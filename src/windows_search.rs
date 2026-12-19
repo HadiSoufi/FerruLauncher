@@ -22,6 +22,8 @@ const CONNECTION: &str = "Provider=Search.CollatorDSO;Extended Properties='Appli
 const FOLDER_ITEM_TYPE: &str = "Directory";
 /// Rows asked of the provider at a time.
 const ROWS_PER_FETCH: usize = 32;
+/// Most results matching by name.
+const NAME_MATCH_LIMIT: usize = 300;
 /// Most results whose words are only in their folders' names, beside the name matches.
 const PATH_MATCH_LIMIT: usize = 100;
 
@@ -72,9 +74,9 @@ impl WindowsSearch {
     }
 
     /// Files and folders for `text` (see `queries`), in no particular order.
-    pub fn search(&self, text: &str, limit: usize) -> Result<Vec<FileHit>, String> {
+    pub fn search(&self, text: &str) -> Result<Vec<FileHit>, String> {
         let mut hits = Vec::new();
-        for (sql, most) in queries(text, limit) {
+        for (sql, most) in queries(text) {
             hits.extend(self.run(&sql, most)?);
         }
         let mut seen = std::collections::HashSet::new();
@@ -109,7 +111,7 @@ unsafe fn read_rows(rowset: &IRowset, limit: usize) -> Result<Vec<FileHit>, Stri
         wType: DBTYPE_WSTR.0 as u16,
         ..Default::default()
     };
-    // The columns of `query_sql`'s SELECT, in order.
+    // The columns of the SELECT in `queries`, in order.
     let bindings = [
         binding(1, offset_of!(Row, path), offset_of!(Row, path_bytes), offset_of!(Row, path_status), size_of::<[u16; 1024]>()),
         binding(2, offset_of!(Row, name), offset_of!(Row, name_bytes), offset_of!(Row, name_status), size_of::<[u16; 512]>()),
@@ -137,8 +139,7 @@ unsafe fn read_rows(rowset: &IRowset, limit: usize) -> Result<Vec<FileHit>, Stri
             let mut handles_at = handles.as_mut_ptr();
             let mut obtained = 0usize;
             let wanted = ROWS_PER_FETCH.min(limit - hits.len());
-            // The generated wrapper takes the handle array's length from a slice of
-            // pointers, so the method is called through the vtable instead.
+            // Through the vtable: the generated wrapper cannot take a caller's handle array.
             let fetched = (rowset.vtable().GetNextRows)(rowset.as_raw(), 0, 0, wanted as isize, &mut obtained, &mut handles_at);
             if fetched.is_err() {
                 break Err(describe(fetched.into()));
@@ -169,18 +170,15 @@ unsafe fn read_rows(rowset: &IRowset, limit: usize) -> Result<Vec<FileHit>, Stri
     }
 }
 
-/// The SQL queries for `text`, each with the most rows to read from it. Every query
-/// matches words through the index of words in names and folder paths (CONTAINS), which
-/// finds a word by its start. A query without one reads the whole index: LIKE '%text%'
-/// took up to 4 minutes here, and SCOPE='file:' alone over 6, holding up every other
-/// client's queries meanwhile. Each query takes about 70 ms; ordering the rows (by
-/// System.Search.Rank) added 40 to 80, and the launcher ranks them itself.
+/// The SQL queries for `text`, each with the most rows to read from it. Every query has a
+/// CONTAINS term, which finds words by their start in the index; one without reads the
+/// whole index, for minutes.
 ///
 /// A typed folder path ("D:\Projects\la") finds what is inside that folder by the rest of
 /// what was typed, or lists the folder when nothing follows its last backslash. Otherwise
 /// every word must start a word in the name; and separately, up to `PATH_MATCH_LIMIT`
 /// items where each word starts a word in the name or in a folder above it.
-fn queries(text: &str, limit: usize) -> Vec<(String, usize)> {
+fn queries(text: &str) -> Vec<(String, usize)> {
     let select = |condition: String, most: usize| {
         (
             format!(
@@ -199,7 +197,7 @@ fn queries(text: &str, limit: usize) -> Vec<(String, usize)> {
         } else {
             format!("SCOPE='file:{folder}' AND CONTAINS(System.FileName, '{}')", prefixes(&words))
         };
-        return vec![select(condition, limit)];
+        return vec![select(condition, NAME_MATCH_LIMIT)];
     }
     let words = index_words(text);
     if words.is_empty() {
@@ -213,7 +211,7 @@ fn queries(text: &str, limit: usize) -> Vec<(String, usize)> {
         })
         .collect();
     vec![
-        select(format!("CONTAINS(System.FileName, '{}')", prefixes(&words)), limit),
+        select(format!("CONTAINS(System.FileName, '{}')", prefixes(&words)), NAME_MATCH_LIMIT),
         select(in_name_or_folders.join(" AND "), PATH_MATCH_LIMIT),
     ]
 }
@@ -251,17 +249,17 @@ mod tests {
 
     #[test]
     fn words_match_names_and_separately_paths() {
-        let queries = queries("calc rs", 50);
+        let queries = queries("calc rs");
         assert_eq!(queries.len(), 2);
         assert!(queries[0].0.contains("CONTAINS(System.FileName, '\"calc*\" AND \"rs*\"')"), "{}", queries[0].0);
-        assert!(queries[0].0.starts_with("SELECT TOP 50 "), "{}", queries[0].0);
+        assert!(queries[0].0.starts_with(&format!("SELECT TOP {NAME_MATCH_LIMIT} ")), "{}", queries[0].0);
         assert!(queries[1].0.contains("CONTAINS(System.ItemFolderPathDisplay, '\"rs*\"')"), "{}", queries[1].0);
         assert_eq!(queries[1].1, PATH_MATCH_LIMIT);
     }
 
     #[test]
     fn a_typed_folder_is_searched_inside() {
-        let queries = queries("D:\\Projects\\la", 10);
+        let queries = queries("D:\\Projects\\la");
         assert_eq!(queries.len(), 1);
         assert!(queries[0].0.contains("SCOPE='file:D:\\Projects' AND CONTAINS(System.FileName, '\"la*\"')"), "{}", queries[0].0);
         assert!(queries_for_listing("D:\\Projects\\").contains("DIRECTORY='file:D:\\Projects'"));
@@ -269,20 +267,20 @@ mod tests {
     }
 
     fn queries_for_listing(text: &str) -> String {
-        queries(text, 10).remove(0).0
+        queries(text).remove(0).0
     }
 
     #[test]
     fn a_path_without_a_drive_is_searched_by_its_words() {
-        let queries = queries("projects\\launcher", 10);
+        let queries = queries("projects\\launcher");
         assert!(queries[0].0.contains("'\"projects*\" AND \"launcher*\"'"), "{}", queries[0].0);
     }
 
     #[test]
     fn quotes_and_wildcards_cannot_break_out() {
         assert_eq!(index_words("it's \"a*b?\" c:"), vec!["its", "ab", "c"]);
-        assert!(queries("\"\" ' *", 10).is_empty());
-        assert!(queries("D:\\it's\\", 10)[0].0.contains("DIRECTORY='file:D:\\it''s'"));
+        assert!(queries("\"\" ' *").is_empty());
+        assert!(queries("D:\\it's\\")[0].0.contains("DIRECTORY='file:D:\\it''s'"));
     }
 
     /// Runs a query against this computer's own index: `cargo test -- --ignored windows_search`.
@@ -295,7 +293,7 @@ mod tests {
         println!("connected in {:?}", started.elapsed());
         for query in ["calc", "launcher", "readme", "calc rs", "projects launcher", "D:\\Projects\\", "D:\\Projects\\la", "zzzqqqxxnothing"] {
             let started = std::time::Instant::now();
-            let hits = search.search(query, 120).expect("search");
+            let hits = search.search(query).expect("search");
             println!("{query:?}: {} hits in {:?}", hits.len(), started.elapsed());
             for hit in hits.iter().take(4) {
                 println!("    {}{}  ({})", hit.name, if hit.is_folder { " [folder]" } else { "" }, hit.full_path);

@@ -70,7 +70,7 @@ pub fn moving(ctx: &egui::Context) -> bool {
 }
 
 /// Marks this frame as moving, and asks for another one.
-pub fn keep_moving(ctx: &egui::Context) {
+fn keep_moving(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(moving_id(), Moving(true)));
     ctx.request_repaint();
 }

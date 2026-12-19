@@ -34,15 +34,19 @@ pub fn page_header(ui: &Ui, p: Palette, area: Rect, title: &str, back_hint: &str
     back.clicked()
 }
 
-/// The accent bar at the left of a highlighted row. While the highlight is on its way,
-/// `lag` points from its target, the bar stretches toward where it is going.
-pub fn accent_bar(p: Palette, row: Rect, inset: f32, height: f32, lag: f32) -> egui::Shape {
-    let stretch = (lag * 0.6).clamp(-height, height);
+/// A highlighted row's fill, with the accent bar at its left. While the highlight is on
+/// its way, `lag` points from its target, the bar stretches toward where it is going.
+pub fn highlight(p: Palette, row: Rect, radius: u8, lag: f32) -> egui::Shape {
+    const BAR_HEIGHT: f32 = 18.0;
+    let stretch = (lag * 0.6).clamp(-BAR_HEIGHT, BAR_HEIGHT);
     let centre = row.center().y;
-    let top = centre - height / 2.0 + stretch.min(0.0);
-    let bottom = centre + height / 2.0 + stretch.max(0.0);
-    let bar = Rect::from_x_y_ranges(row.left() + inset - 1.5..=row.left() + inset + 1.5, top..=bottom);
-    egui::Shape::rect_filled(bar, CornerRadius::same(2), p.accent)
+    let top = centre - BAR_HEIGHT / 2.0 + stretch.min(0.0);
+    let bottom = centre + BAR_HEIGHT / 2.0 + stretch.max(0.0);
+    let bar = Rect::from_x_y_ranges(row.left() + 1.5..=row.left() + 4.5, top..=bottom);
+    egui::Shape::Vec(vec![
+        egui::Shape::rect_filled(row, CornerRadius::same(radius), p.selection),
+        egui::Shape::rect_filled(bar, CornerRadius::same(2), p.accent),
+    ])
 }
 
 /// A button with a label, its fill easing in under the pointer and darkening while pressed.
@@ -199,19 +203,35 @@ pub fn slider(ui: &mut Ui, p: Palette, value: &mut f32, range: RangeInclusive<f3
 /// is clicked or Enter is pressed in the field, and empties the field.
 pub fn field_with_button(ui: &mut Ui, p: Palette, id: Id, hint: &str, password: bool, label: &str) -> Option<String> {
     let mut text: String = ui.data_mut(|d| d.get_temp(id).unwrap_or_default());
-    let mut submitted = None;
+    let mut entered = None;
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let clicked = button(ui, p, label).clicked();
             let field = ui.add(TextEdit::singleline(&mut text).password(password).hint_text(hint).desired_width(ui.available_width()));
-            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (clicked || entered) && !text.trim().is_empty() {
-                submitted = Some(std::mem::take(&mut text).trim().to_owned());
+            if (clicked || submitted(ui, &field)) && !text.trim().is_empty() {
+                entered = Some(std::mem::take(&mut text).trim().to_owned());
             }
         });
     });
     ui.data_mut(|d| d.insert_temp(id, text));
-    submitted
+    entered
+}
+
+/// A one-line text field without a frame, for a shape drawn around it.
+pub fn bare_field<'t>(text: &'t mut String, id: Id, p: Palette, size: f32, hint: &str, width: f32) -> TextEdit<'t> {
+    TextEdit::singleline(text)
+        .id(id)
+        .frame(egui::Frame::NONE)
+        .font(theme::text(size))
+        .text_color(p.text)
+        .hint_text(egui::RichText::new(hint).color(p.text_faint))
+        .align(Align2::LEFT_CENTER)
+        .desired_width(width)
+}
+
+/// Whether Enter was pressed in the one-line field, which takes its focus away.
+pub fn submitted(ui: &Ui, field: &Response) -> bool {
+    field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
 
 /// `glyph` drawn turned `angle` radians about `centre`.

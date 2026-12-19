@@ -3,37 +3,56 @@
 
 use crate::config::{LaunchRecord, unix_now};
 
+/// What was typed, trimmed, with its lowercase forms worked out once for every name it is
+/// scored against.
+pub struct Query {
+    pub text: String,
+    phrase: String,
+    words: Vec<String>,
+}
+
+impl Query {
+    pub fn new(text: &str) -> Self {
+        let text = text.trim().to_string();
+        let phrase = text.to_lowercase();
+        let words = phrase.split_whitespace().map(str::to_string).collect();
+        Self { text, phrase, words }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+}
+
 /// Score for a name matching the query, or `None` if it does not match.
 ///
 /// Every space-separated word of the query must match somewhere in the name.
 /// Per word, best first: the whole name; the start of the name; the start of a
 /// word in the name; the name's initials ("vsc" → "Visual Studio Code"); anywhere
 /// in the name; the letters in order with gaps.
-pub fn name_match_score(name: &str, query: &str) -> Option<i32> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    if words.is_empty() {
+pub fn name_match_score(name: &str, query: &Query) -> Option<i32> {
+    if query.is_empty() {
         return None;
     }
     let (name_lower, starts) = lowercase_with_word_starts(name);
     let initials: String = starts.iter().filter_map(|&i| name_lower[i..].chars().next()).collect();
 
     let mut total = 0;
-    for word in &words {
+    for word in &query.words {
         total += word_score(&name_lower, word, &starts, &initials)?;
     }
     // The query typed as one phrase at the start of the name beats the same words scattered.
-    if words.len() > 1 && name_lower.starts_with(&query.trim().to_lowercase()) {
+    if query.words.len() > 1 && name_lower.starts_with(&query.phrase) {
         total += 200;
     }
-    Some(total / words.len() as i32)
+    Some(total / query.words.len() as i32)
 }
 
-/// Whether every space-separated word of the query appears somewhere in the name,
-/// ignoring case: "s" and "proj" are both in "Sample.uproject".
-pub fn contains_every_word(name: &str, query: &str) -> bool {
+/// Whether every word of the query appears somewhere in the name, ignoring case: "s" and
+/// "proj" are both in "Sample.uproject".
+pub fn contains_every_word(name: &str, query: &Query) -> bool {
     let name = name.to_lowercase();
-    let mut words = query.split_whitespace().peekable();
-    words.peek().is_some() && words.all(|word| name.contains(&word.to_lowercase()))
+    !query.is_empty() && query.words.iter().all(|word| name.contains(word.as_str()))
 }
 
 /// The name in lowercase, and the byte offsets in that lowercase string where a word
@@ -147,17 +166,18 @@ const IN_TYPED_FOLDER_SCORE: i32 = 700;
 /// Score for an item from a query typed as a path ("D:\Projects\la", "launcher\src\"): its
 /// folder must end with what comes before the last backslash, and its name is scored
 /// against what follows. Otherwise, `PATH_MATCH_SCORE` when the path holds the query.
-pub fn typed_path_score(full_path: &str, query: &str) -> Option<i32> {
-    let (typed_folder, typed_name) = query.trim().rsplit_once('\\')?;
+pub fn typed_path_score(full_path: &str, query: &Query) -> Option<i32> {
+    let (typed_folder, typed_name) = query.phrase.rsplit_once('\\')?;
     let (folder, name) = full_path.rsplit_once('\\')?;
-    if !folder.to_lowercase().ends_with(&typed_folder.to_lowercase()) {
+    if !folder.to_lowercase().ends_with(typed_folder) {
         return contains_every_word(full_path, query).then_some(PATH_MATCH_SCORE);
     }
-    if typed_name.trim().is_empty() { Some(IN_TYPED_FOLDER_SCORE) } else { file_name_score(name, typed_name) }
+    let typed_name = Query::new(typed_name);
+    if typed_name.is_empty() { Some(IN_TYPED_FOLDER_SCORE) } else { file_name_score(name, &typed_name) }
 }
 
 /// Score for a file: the better of its full name and its name without extension.
-pub fn file_name_score(file_name: &str, query: &str) -> Option<i32> {
+pub fn file_name_score(file_name: &str, query: &Query) -> Option<i32> {
     let stem = file_name.rsplit_once('.').map(|(stem, _)| stem).filter(|s| !s.is_empty());
     let full = name_match_score(file_name, query);
     let without_extension = stem.and_then(|s| name_match_score(s, query));
@@ -168,28 +188,32 @@ pub fn file_name_score(file_name: &str, query: &str) -> Option<i32> {
 mod tests {
     use super::*;
 
+    fn q(text: &str) -> Query {
+        Query::new(text)
+    }
+
     #[test]
     fn a_typed_path_scores_the_name_after_its_folder() {
         let launcher = "D:\\Projects\\launcher";
-        assert!(typed_path_score(launcher, "D:\\Projects\\la").unwrap() > PATH_MATCH_SCORE);
-        assert_eq!(typed_path_score(launcher, "d:\\projects\\"), Some(IN_TYPED_FOLDER_SCORE));
-        assert_eq!(typed_path_score("D:\\Projects", "D:\\"), Some(IN_TYPED_FOLDER_SCORE));
+        assert!(typed_path_score(launcher, &q("D:\\Projects\\la")).unwrap() > PATH_MATCH_SCORE);
+        assert_eq!(typed_path_score(launcher, &q("d:\\projects\\")), Some(IN_TYPED_FOLDER_SCORE));
+        assert_eq!(typed_path_score("D:\\Projects", &q("D:\\")), Some(IN_TYPED_FOLDER_SCORE));
         // Deeper inside the typed folder: only the path holds the query.
-        assert_eq!(typed_path_score("D:\\Projects\\launcher\\src\\main.rs", "projects\\launcher"), Some(PATH_MATCH_SCORE));
-        assert_eq!(typed_path_score("D:\\Other\\launcher", "projects\\la"), None);
+        assert_eq!(typed_path_score("D:\\Projects\\launcher\\src\\main.rs", &q("projects\\launcher")), Some(PATH_MATCH_SCORE));
+        assert_eq!(typed_path_score("D:\\Other\\launcher", &q("projects\\la")), None);
     }
 
     #[test]
     fn contained_words_match_anywhere_in_the_name() {
-        assert!(contains_every_word("Sample.uproject", "s"));
-        assert!(contains_every_word("Sample.uproject", "proj"));
-        assert!(contains_every_word("Sample.uproject", "PROJ sample"));
-        assert!(!contains_every_word("Sample.uproject", "sample x"));
-        assert!(!contains_every_word("Sample.uproject", "  "));
+        assert!(contains_every_word("Sample.uproject", &q("s")));
+        assert!(contains_every_word("Sample.uproject", &q("proj")));
+        assert!(contains_every_word("Sample.uproject", &q("PROJ sample")));
+        assert!(!contains_every_word("Sample.uproject", &q("sample x")));
+        assert!(!contains_every_word("Sample.uproject", &q("  ")));
     }
 
     fn score(name: &str, query: &str) -> i32 {
-        name_match_score(name, query).unwrap_or(i32::MIN)
+        name_match_score(name, &q(query)).unwrap_or(i32::MIN)
     }
 
     #[test]
@@ -201,7 +225,7 @@ mod tests {
 
     #[test]
     fn initials_match() {
-        assert!(name_match_score("Visual Studio Code", "vsc").is_some());
+        assert!(name_match_score("Visual Studio Code", &q("vsc")).is_some());
         assert!(score("Visual Studio Code", "vsc") > score("Visual Studio Installer", "vsc"));
     }
 
@@ -212,25 +236,25 @@ mod tests {
 
     #[test]
     fn letters_in_order_match_but_rank_low() {
-        let s = name_match_score("Firefox", "ffx").expect("in-order letters match");
+        let s = name_match_score("Firefox", &q("ffx")).expect("in-order letters match");
         assert!(s < score("Firefox", "fire"));
     }
 
     #[test]
     fn missing_letters_do_not_match() {
-        assert_eq!(name_match_score("Firefox", "fz"), None);
-        assert_eq!(name_match_score("Firefox", ""), None);
+        assert_eq!(name_match_score("Firefox", &q("fz")), None);
+        assert_eq!(name_match_score("Firefox", &q("")), None);
     }
 
     #[test]
     fn every_query_word_must_match() {
-        assert!(name_match_score("Visual Studio Code", "studio code").is_some());
-        assert_eq!(name_match_score("Visual Studio Code", "studio zzz"), None);
+        assert!(name_match_score("Visual Studio Code", &q("studio code")).is_some());
+        assert_eq!(name_match_score("Visual Studio Code", &q("studio zzz")), None);
     }
 
     #[test]
     fn file_extension_does_not_hurt_an_exact_name() {
-        assert_eq!(file_name_score("chrome.exe", "chrome"), Some(1000));
+        assert_eq!(file_name_score("chrome.exe", &q("chrome")), Some(1000));
     }
 
     #[test]

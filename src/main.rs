@@ -80,7 +80,6 @@ fn main() -> eframe::Result {
             }
             return Ok(());
         }
-        // A second `launcher --toggle` sets this event; the running launcher toggles.
         let event_handle = toggle_event.0 as usize;
         std::thread::spawn(move || {
             let event = windows::Win32::Foundation::HANDLE(event_handle as *mut _);
@@ -111,6 +110,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Launcher",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::LauncherApp::new(cc, show_on_start, first_query, test_mode)))),
+        Box::new(move |cc| Ok(Box::new(ui::LauncherApp::new(cc, config, show_on_start, first_query, test_mode)))),
     )
 }

@@ -3,7 +3,9 @@
 //! capsule, between it and the panel, at the top of the panel, or below the panel.
 
 use super::{
-    Action, ActiveShape, AnswerCard, AnswerState, FileSearchStatus, LauncherApp, ResultItem, ViewHeight, motion, theme,
+    Action, ActiveShape, AnswerCard, AnswerState, LauncherApp, ViewHeight, motion,
+    search::{self, FileSearchStatus, ResultItem, Search},
+    theme,
     theme::{Palette, glyph},
     widgets,
 };
@@ -14,7 +16,7 @@ use crate::{
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect,
-    Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, text::LayoutJob, vec2,
+    Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, text::LayoutJob, vec2,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -56,36 +58,22 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
     let capsule_rect = Rect::from_min_size(area.min, vec2(area.width(), CAPSULE_HEIGHT));
     capsule(app, ui, capsule_rect, actions);
     let position = app.config.answers.enabled.then_some(app.config.answers.position);
-    // The bottom of what is drawn so far, where it will be a frame from now, and where it
-    // will be once nothing moves.
-    let mut bottom = capsule_rect.bottom();
-    let mut next_bottom = bottom;
-    let mut settled_bottom = bottom;
-    let height_so_far = |bottom: f32, settled_bottom: f32| ViewHeight { shown: bottom - area.top(), settled: settled_bottom - area.top() };
-
-    if position == Some(AnswerPosition::BetweenSearchAndResults)
-        && let Some(answer) = lay_out_answer(app, ui, area.width(), AnswerFrame::Glass)
-    {
-        let rect = Rect::from_min_size(pos2(area.left(), bottom + GAP), vec2(area.width(), answer.height));
-        let next_frame = Rect::from_min_size(pos2(area.left(), next_bottom + GAP), vec2(area.width(), answer.next_height));
-        settled_bottom += GAP + answer.settled_height;
-        draw_answer(app, ui, rect, next_frame, answer, actions);
-        bottom = rect.bottom();
-        next_bottom = next_frame.bottom();
+    let mut stack = Stack { area, bottom: capsule_rect.bottom(), next_bottom: capsule_rect.bottom(), settled_bottom: capsule_rect.bottom() };
+    if position == Some(AnswerPosition::BetweenSearchAndResults) {
+        answer_card(app, ui, &mut stack, actions);
     }
 
-    let query_empty = app.query.trim().is_empty();
+    let query_empty = app.search.is_empty();
     let panel_id = Id::unique("results panel");
     if query_empty && app.config.pinned.is_empty() {
         motion::hidden(&ctx, panel_id);
-        return height_so_far(bottom, settled_bottom);
+        return stack.height();
     }
 
-    // The panel's size is known only after its contents are laid out, so its
-    // background goes into a slot reserved beneath them. It is drawn at the height its
-    // contents had last frame, easing to a new one; the contents are clipped to it.
+    // The background goes in a slot beneath the contents, at the height they had last
+    // frame, easing to a new one; the contents are clipped to it.
     let background = ui.painter().add(egui::Shape::Noop);
-    let panel_top = bottom + GAP;
+    let panel_top = stack.bottom + GAP;
     let shown_height = motion::shown_height(&ctx, panel_id);
     let content_area = Rect::from_min_size(
         pos2(area.left() + PANEL_PADDING, panel_top + PANEL_PADDING),
@@ -110,52 +98,96 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
     }
     let full_height = panel.min_rect().bottom() + PANEL_PADDING - panel_top;
     motion::measure(&ctx, panel_id, full_height);
-    let panel_rect = Rect::from_min_size(pos2(area.left(), panel_top), vec2(area.width(), shown_height.unwrap_or(full_height)));
-    let next_height = motion::next_frame(&ctx, panel_id).unwrap_or(panel_rect.height());
-    let next_frame = Rect::from_min_size(pos2(area.left(), next_bottom + GAP), vec2(area.width(), next_height));
-    // The panel holds the highlight while it is on a result or tile, or on the card inside it.
+    let height = shown_height.unwrap_or(full_height);
+    let next_height = motion::next_frame(&ctx, panel_id).unwrap_or(height);
+    let (panel_rect, next_frame) = stack.add(height, next_height, full_height);
     let panel_active = app.active_shape == ActiveShape::Results
         || (app.active_shape == ActiveShape::AnswerCard && position == Some(AnswerPosition::InsideResults));
     let outline = shape_outline(&app.palette, motion::switch(&ctx, Id::unique("results panel active"), panel_active, motion::QUICK));
     let shape = app.moving_glass_shape(panel_rect, next_frame, SHAPE_RADIUS, outline);
     ui.painter().set(background, shape);
-    bottom = panel_rect.bottom();
-    next_bottom = next_frame.bottom();
-    settled_bottom += GAP + full_height;
-
-    if position == Some(AnswerPosition::BelowResults)
-        && let Some(answer) = lay_out_answer(app, ui, area.width(), AnswerFrame::Glass)
-    {
-        let rect = Rect::from_min_size(pos2(area.left(), bottom + GAP), vec2(area.width(), answer.height));
-        let next_frame = Rect::from_min_size(pos2(area.left(), next_bottom + GAP), vec2(area.width(), answer.next_height));
-        settled_bottom += GAP + answer.settled_height;
-        draw_answer(app, ui, rect, next_frame, answer, actions);
-        bottom = rect.bottom();
+    if position == Some(AnswerPosition::BelowResults) {
+        answer_card(app, ui, &mut stack, actions);
     }
-    height_so_far(bottom, settled_bottom)
+    stack.height()
+}
+
+/// The shapes down the view so far: where their bottom is now, where it will be a frame
+/// from now, and where it will be once nothing moves.
+struct Stack {
+    area: Rect,
+    bottom: f32,
+    next_bottom: f32,
+    settled_bottom: f32,
+}
+
+impl Stack {
+    /// Room for a shape below the others, now and a frame from now.
+    fn add(&mut self, height: f32, next_height: f32, settled_height: f32) -> (Rect, Rect) {
+        let at = |top: f32, height: f32| Rect::from_min_size(pos2(self.area.left(), top + GAP), vec2(self.area.width(), height));
+        let (rect, next) = (at(self.bottom, height), at(self.next_bottom, next_height));
+        self.bottom = rect.bottom();
+        self.next_bottom = next.bottom();
+        self.settled_bottom += GAP + settled_height;
+        (rect, next)
+    }
+
+    fn height(&self) -> ViewHeight {
+        ViewHeight { shown: self.bottom - self.area.top(), settled: self.settled_bottom - self.area.top() }
+    }
+}
+
+/// The answer card in a glass shape of its own, below the others.
+fn answer_card(app: &mut LauncherApp, ui: &mut Ui, stack: &mut Stack, actions: &mut Vec<Action>) {
+    let Some(answer) = lay_out_answer(app, ui, stack.area.width(), AnswerFrame::Glass) else { return };
+    let (rect, next_frame) = stack.add(answer.height, answer.next_height, answer.settled_height);
+    draw_answer(app, ui, rect, next_frame, answer, actions);
+}
+
+/// The keys the search view acts on, taken from egui's input.
+struct Keys {
+    next: bool,
+    previous: bool,
+    open: bool,
+    reveal: bool,
+    admin: bool,
+    pin: bool,
+    settings: bool,
+    escape: bool,
+    ask: bool,
+}
+
+impl Keys {
+    fn take(ctx: &egui::Context, query_empty: bool) -> Self {
+        ctx.input_mut(|i| {
+            let mut take = |modifiers, key| i.consume_key(modifiers, key);
+            // Tab asks Claude about a typed query, and moves between pinned tiles otherwise.
+            let ask = !query_empty && take(Modifiers::NONE, Key::Tab);
+            let next = take(Modifiers::NONE, Key::ArrowDown)
+                || (query_empty && (take(Modifiers::NONE, Key::Tab) || take(Modifiers::NONE, Key::ArrowRight)));
+            let previous = take(Modifiers::NONE, Key::ArrowUp)
+                || take(Modifiers::SHIFT, Key::Tab)
+                || (query_empty && take(Modifiers::NONE, Key::ArrowLeft));
+            Keys {
+                next,
+                previous,
+                admin: take(Modifiers::CTRL | Modifiers::SHIFT, Key::Enter),
+                reveal: take(Modifiers::CTRL, Key::Enter),
+                open: take(Modifiers::NONE, Key::Enter),
+                pin: take(Modifiers::CTRL, Key::P),
+                settings: take(Modifiers::CTRL, Key::Comma),
+                escape: take(Modifiers::NONE, Key::Escape),
+                ask,
+            }
+        })
+    }
 }
 
 fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
-    let query_empty = app.query.trim().is_empty();
-    let item_count = if query_empty { app.config.pinned.len() } else { app.results.len() };
-    let (next, previous, open, reveal, admin, pin, settings, escape, ask) = ctx.input_mut(|i| {
-        // Tab asks Claude about a typed query, and moves between pinned tiles otherwise.
-        let ask = !query_empty && i.consume_key(Modifiers::NONE, Key::Tab);
-        let next = i.consume_key(Modifiers::NONE, Key::ArrowDown)
-            || (query_empty && i.consume_key(Modifiers::NONE, Key::Tab))
-            || (query_empty && i.consume_key(Modifiers::NONE, Key::ArrowRight));
-        let previous = i.consume_key(Modifiers::NONE, Key::ArrowUp)
-            || i.consume_key(Modifiers::SHIFT, Key::Tab)
-            || (query_empty && i.consume_key(Modifiers::NONE, Key::ArrowLeft));
-        let admin = i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Enter);
-        let reveal = i.consume_key(Modifiers::CTRL, Key::Enter);
-        let open = i.consume_key(Modifiers::NONE, Key::Enter);
-        let pin = i.consume_key(Modifiers::CTRL, Key::P);
-        let settings = i.consume_key(Modifiers::CTRL, Key::Comma);
-        let escape = i.consume_key(Modifiers::NONE, Key::Escape);
-        (next, previous, open, reveal, admin, pin, settings, escape, ask)
-    });
-    if ask {
+    let query_empty = app.search.is_empty();
+    let item_count = if query_empty { app.config.pinned.len() } else { app.search.results.len() };
+    let keys = Keys::take(ctx, query_empty);
+    if keys.ask {
         actions.push(Action::Ask);
     }
 
@@ -163,35 +195,35 @@ fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Act
     if !card_selectable && app.active_shape == ActiveShape::AnswerCard {
         app.active_shape = ActiveShape::SearchBox;
     }
-    if next {
+    if keys.next {
         move_selection(app, item_count, card_selectable, 1);
     }
-    if previous {
+    if keys.previous {
         move_selection(app, item_count, card_selectable, -1);
     }
     if app.active_shape == ActiveShape::AnswerCard {
-        if open {
+        if keys.open {
             actions.push(Action::OpenChat);
         }
     } else if let Some((name, target)) = selected_item(app, query_empty) {
-        if admin {
+        if keys.admin {
             actions.push(Action::LaunchAsAdmin(target));
-        } else if reveal {
+        } else if keys.reveal {
             actions.push(Action::Reveal(target));
-        } else if open {
+        } else if keys.open {
             actions.push(Action::Launch(target));
-        } else if pin {
+        } else if keys.pin {
             actions.push(Action::TogglePin { name, target });
         }
     }
-    if settings {
+    if keys.settings {
         actions.push(Action::OpenSettings);
     }
-    if escape {
+    if keys.escape {
         if query_empty {
             actions.push(Action::Hide);
         } else {
-            app.query.clear();
+            app.search.text.clear();
         }
     }
 }
@@ -207,22 +239,23 @@ fn move_selection(app: &mut LauncherApp, item_count: usize, card_selectable: boo
     let card_first = app.config.answers.position != AnswerPosition::BelowResults;
     let card_slot = if card_first { 0 } else { item_count };
     let first_row_slot = usize::from(card_selectable && card_first);
-    let current = if app.active_shape == ActiveShape::AnswerCard { card_slot } else { app.selected + first_row_slot };
+    let current = if app.active_shape == ActiveShape::AnswerCard { card_slot } else { app.search.selected + first_row_slot };
     let target = (current as isize + step).rem_euclid(slots as isize) as usize;
     if card_selectable && target == card_slot {
         app.active_shape = ActiveShape::AnswerCard;
     } else {
         app.active_shape = ActiveShape::Results;
-        app.selected = target - first_row_slot;
+        app.search.selected = target - first_row_slot;
     }
 }
 
 /// The highlighted result, or pinned tile when the query is empty: its name and target.
 fn selected_item(app: &LauncherApp, query_empty: bool) -> Option<(String, LaunchTarget)> {
+    let selected = app.search.selected;
     if query_empty {
-        app.config.pinned.get(app.selected).map(|p| (p.name.clone(), p.target.clone()))
+        app.config.pinned.get(selected).map(|p| (p.name.clone(), p.target.clone()))
     } else {
-        app.results.get(app.selected).map(|r| (r.title.clone(), r.target.clone()))
+        app.search.results.get(selected).map(|r| (r.title.clone(), r.target.clone()))
     }
 }
 
@@ -274,16 +307,8 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
     }
 
     let text_rect = Rect::from_min_max(pos2(rect.left() + 46.0, rect.top()), pos2(gear_rect.left() - 6.0, rect.bottom()));
-    let edit = TextEdit::singleline(&mut app.query)
-        .id(query_id)
-        .frame(egui::Frame::NONE)
-        .font(theme::text(19.0))
-        .text_color(p.text)
-        .hint_text(egui::RichText::new("Search apps and files").color(p.text_faint).font(theme::text(19.0)))
-        .align(Align2::LEFT_CENTER)
-        .desired_width(text_rect.width())
-        // Keeps focus on Tab, which `handle_keys` takes before the field sees it.
-        .lock_focus(true);
+    // Locked so Tab, which `handle_keys` takes, does not move focus away.
+    let edit = widgets::bare_field(&mut app.search.text, query_id, p, 19.0, "Search apps and files", text_rect.width()).lock_focus(true);
     let response = ui.put(text_rect, edit);
     if app.focus_query_next_frame {
         response.request_focus();
@@ -291,10 +316,10 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
     }
 }
 
-fn draw_icon(app: &mut LauncherApp, painter: &egui::Painter, target: &LaunchTarget, kind: ResultKind, rect: Rect) {
+fn draw_icon(app: &LauncherApp, painter: &egui::Painter, target: &LaunchTarget, kind: ResultKind, rect: Rect) {
     match app.icons.get(target) {
         Some(texture) => {
-            painter.image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            painter.image(texture, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         }
         None => {
             let fallback = match kind {
@@ -312,49 +337,42 @@ fn menu_entry(ui: &mut Ui, icon: &str, label: &str) -> bool {
     let color = ui.visuals().text_color();
     job.append(icon, 0.0, egui::TextFormat::simple(theme::icon(13.0), color));
     job.append(label, 10.0, egui::TextFormat::simple(theme::text(14.0), color));
-    // A frameless button never paints a background; this one paints it only when hovered
-    // or pressed.
     let entry = egui::Button::new(job).frame(true).frame_when_inactive(false).min_size(vec2(200.0, 26.0));
     ui.add(entry).clicked()
 }
 
-fn result_menu(ui: &mut Ui, item: &ResultItem, pinned: bool, actions: &mut Vec<Action>) {
-    if menu_entry(ui, glyph::OPEN, "Open") {
-        actions.push(Action::Launch(item.target.clone()));
-    }
-    if menu_entry(ui, glyph::ADMIN, "Run as administrator") {
-        actions.push(Action::LaunchAsAdmin(item.target.clone()));
-    }
-    if item.target.file_path().is_some() {
-        if menu_entry(ui, glyph::FOLDER, "Show in folder") {
-            actions.push(Action::Reveal(item.target.clone()));
-        }
-        if menu_entry(ui, glyph::COPY, "Copy path") {
-            actions.push(Action::CopyPath(item.target.clone()));
+/// Open, Run as administrator, and for a file, Show in folder and Copy path.
+fn launch_entries(ui: &mut Ui, target: &LaunchTarget, actions: &mut Vec<Action>) {
+    let entries = [
+        (glyph::OPEN, "Open", Action::Launch as fn(LaunchTarget) -> Action),
+        (glyph::ADMIN, "Run as administrator", Action::LaunchAsAdmin),
+    ];
+    let file_entries = [(glyph::FOLDER, "Show in folder", Action::Reveal as fn(LaunchTarget) -> Action), (glyph::COPY, "Copy path", Action::CopyPath)];
+    let has_file = target.file_path().is_some();
+    for (icon, label, action) in entries.into_iter().chain(file_entries.into_iter().filter(|_| has_file)) {
+        if menu_entry(ui, icon, label) {
+            actions.push(action(target.clone()));
         }
     }
-    ui.separator();
+}
+
+fn pin_entry(ui: &mut Ui, name: &str, target: &LaunchTarget, pinned: bool, actions: &mut Vec<Action>) {
     let (icon, label) = if pinned { (glyph::UNPIN, "Unpin") } else { (glyph::PIN, "Pin") };
     if menu_entry(ui, icon, label) {
-        actions.push(Action::TogglePin { name: item.title.clone(), target: item.target.clone() });
+        actions.push(Action::TogglePin { name: name.to_string(), target: target.clone() });
     }
 }
 
 fn results_list(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    let results = std::mem::take(&mut app.results);
-    let query = app.results_query.clone();
     let list = ResultList {
         id: Id::unique("results"),
-        query: &query,
-        items: &results,
-        selected: (app.active_shape != ActiveShape::AnswerCard).then_some(app.selected),
+        search: &app.search,
+        selected: (app.active_shape != ActiveShape::AnswerCard).then_some(app.search.selected),
         rows_shown: app.config.search.rows_shown,
         on_click: RowAction::Launch,
     };
-    let pointed_at = result_list(app, ui, list, actions);
-    app.results = results;
-    if let Some(index) = pointed_at {
-        app.selected = index;
+    if let Some(index) = result_list(app, ui, list, actions) {
+        app.search.selected = index;
         app.active_shape = ActiveShape::Results;
     }
 }
@@ -375,13 +393,12 @@ impl RowAction {
     }
 }
 
-/// A list of results, `rows_shown` rows tall, scrolling to the rest.
+/// A search's results, `rows_shown` rows tall, scrolling to the rest.
 pub struct ResultList<'a> {
     /// Its highlight and scroll position are kept under this.
     pub id: Id,
-    /// The query the results are for; a new one starts the list at the top.
-    pub query: &'a str,
-    pub items: &'a [ResultItem],
+    /// New text starts the list at the top.
+    pub search: &'a Search,
     /// The highlighted row, if any. When it changes, the list scrolls to it.
     pub selected: Option<usize>,
     pub rows_shown: usize,
@@ -390,7 +407,7 @@ pub struct ResultList<'a> {
 
 /// Draws the list; returns the row the pointer moved onto, if any. Only the rows in
 /// view are laid out.
-pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions: &mut Vec<Action>) -> Option<usize> {
+pub fn result_list(app: &LauncherApp, ui: &mut Ui, list: ResultList, actions: &mut Vec<Action>) -> Option<usize> {
     let p = app.palette;
     let ctx = ui.ctx().clone();
     let spacing = ui.spacing().item_spacing.y;
@@ -399,21 +416,20 @@ pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions
     let selection_moved = ctx.data(|d| d.get_temp::<Option<usize>>(selected_last_frame_id)) != Some(list.selected);
     ctx.data_mut(|d| d.insert_temp(selected_last_frame_id, list.selected));
     let mut pointed_at = None;
-    // A thin bar at the right edge while there are rows out of view, wider under the pointer.
+    let items = &list.search.results;
     ui.spacing_mut().scroll =
         egui::style::ScrollStyle { dormant_handle_opacity: 0.4, bar_outer_margin: 6.0, ..egui::style::ScrollStyle::floating() };
     egui::ScrollArea::vertical()
-        .id_salt((list.id, list.query))
+        .id_salt((list.id, &list.search.text))
         .max_height(list.rows_shown.max(1) as f32 * pitch - spacing)
         .auto_shrink([false, true])
-        .show_rows(ui, ROW_HEIGHT, list.items.len(), |ui, in_view| {
-            // The highlight slides to the selected row, beneath the rows.
+        .show_rows(ui, ROW_HEIGHT, items.len(), |ui, in_view| {
             let highlight = ui.painter().add(egui::Shape::Noop);
             let left = ui.max_rect().left();
             let width = ui.available_width();
             let first_row_top = ui.max_rect().top() - in_view.start as f32 * pitch;
             for index in in_view {
-                let item = &list.items[index];
+                let item = &items[index];
                 let (rect, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
                 if response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                     pointed_at = Some(index);
@@ -429,13 +445,17 @@ pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions
                 if response.clicked() {
                     actions.push(list.on_click.action(item));
                 }
-                response.context_menu(|ui| result_menu(ui, item, pinned, actions));
+                response.context_menu(|ui| {
+                    launch_entries(ui, &item.target, actions);
+                    ui.separator();
+                    pin_entry(ui, &item.title, &item.target, pinned, actions);
+                });
             }
-            if let Some(selected) = list.selected.filter(|&index| index < list.items.len()) {
+            if let Some(selected) = list.selected.filter(|&index| index < items.len()) {
                 let target = selected as f32 * pitch;
                 let offset = motion::ease(&ctx, list.id.with("highlight"), target, motion::QUICK);
                 let rect = Rect::from_min_size(pos2(left, first_row_top + offset), vec2(width, ROW_HEIGHT));
-                ui.painter().set(highlight, selection_highlight(p, rect, target - offset));
+                ui.painter().set(highlight, widgets::highlight(p, rect, INNER_RADIUS, target - offset));
                 if selection_moved {
                     let row = Rect::from_min_size(pos2(left, first_row_top + selected as f32 * pitch), vec2(width, ROW_HEIGHT));
                     ui.scroll_to_rect(row, None);
@@ -446,7 +466,7 @@ pub fn result_list(app: &mut LauncherApp, ui: &mut Ui, list: ResultList, actions
 }
 
 /// One result: its icon, name, and path under the name, with what it is on the right.
-fn result_row(app: &mut LauncherApp, ui: &Ui, painter: &egui::Painter, rect: Rect, item: &ResultItem, pinned: bool) {
+fn result_row(app: &LauncherApp, ui: &Ui, painter: &egui::Painter, rect: Rect, item: &ResultItem, pinned: bool) {
     let p = app.palette;
     let icon_rect = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(ROW_ICON, ROW_ICON));
     draw_icon(app, painter, &item.target, item.kind, icon_rect);
@@ -491,25 +511,17 @@ pub fn fit_path(ui: &Ui, path: &str, font: FontId, width: f32) -> String {
     (1..parts.len() - 1).rev().map(shortened).find(|candidate| fits(candidate)).unwrap_or_else(|| shortened(1))
 }
 
-/// The selected row's fill, with the accent bar at its left; `lag` as for `accent_bar`.
-fn selection_highlight(p: theme::Palette, rect: Rect, lag: f32) -> egui::Shape {
-    egui::Shape::Vec(vec![
-        egui::Shape::rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.selection),
-        widgets::accent_bar(p, rect, 3.0, 18.0, lag),
-    ])
-}
-
 /// A line under the results when there is something to say: files unavailable, still
 /// searching, or no matches.
 fn status_line(app: &LauncherApp, ui: &mut Ui) {
     let p = app.palette;
-    let (icon, text, color) = match &app.file_status {
+    let alone = app.search.results.is_empty();
+    let (icon, text, color) = match &app.search.file_status {
         FileSearchStatus::Unavailable(reason) => (Some(glyph::WARNING), format!("Files unavailable: {reason}"), p.warning),
-        FileSearchStatus::Searching if app.results.is_empty() => (None, "Searching files…".to_string(), p.text_muted),
-        _ if app.results.is_empty() => (None, "No matches".to_string(), p.text_muted),
+        FileSearchStatus::Searching if alone => (None, "Searching files…".to_string(), p.text_muted),
+        _ if alone => (None, "No matches".to_string(), p.text_muted),
         _ => return,
     };
-    let alone = app.results.is_empty();
     let appear = motion::ease_from(ui.ctx(), Id::unique("status line").with(&text), 0.0, 1.0, motion::NORMAL);
     let mut job = LayoutJob::default();
     if let Some(icon) = icon {
@@ -534,8 +546,7 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
     ui.add_space(4.0);
 
-    let pins = app.config.pinned.clone();
-    // The highlight slides to the selected tile, beneath the tiles.
+    let pins = &app.config.pinned;
     let highlight = ui.painter().add(egui::Shape::Noop);
     let mut selected_rect = None;
 
@@ -549,7 +560,7 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             for (column_index, pin) in row.iter().enumerate() {
                 let index = row_index * columns + column_index;
                 let (rect, response) = ui.allocate_exact_size(TILE_SIZE, Sense::click_and_drag());
-                if index == app.selected {
+                if index == app.search.selected {
                     selected_rect = Some(rect);
                 }
                 let dragged_over = response.dnd_hover_payload::<usize>().is_some_and(|from| *from != index);
@@ -574,29 +585,23 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 if response.clicked() {
                     actions.push(Action::Launch(pin.target.clone()));
                 }
-                let count = pins.len();
-                let location = app.pin_as_result(pin, &[]).subtitle;
-                let hover_text = if location.is_empty() { pin.name.clone() } else { format!("{}\n{location}", pin.name) };
-                response.on_hover_text(hover_text).context_menu(|ui| {
-                    if menu_entry(ui, glyph::OPEN, "Open") {
-                        actions.push(Action::Launch(pin.target.clone()));
+                let response = response.on_hover_ui(|ui| {
+                    ui.label(&pin.name);
+                    let location = search::location(&pin.target, &app.apps);
+                    if !location.is_empty() {
+                        ui.label(location);
                     }
-                    if menu_entry(ui, glyph::ADMIN, "Run as administrator") {
-                        actions.push(Action::LaunchAsAdmin(pin.target.clone()));
-                    }
-                    if pin.target.file_path().is_some() && menu_entry(ui, glyph::FOLDER, "Show in folder") {
-                        actions.push(Action::Reveal(pin.target.clone()));
-                    }
+                });
+                response.context_menu(|ui| {
+                    launch_entries(ui, &pin.target, actions);
                     ui.separator();
                     if index > 0 && menu_entry(ui, glyph::LEFT, "Move left") {
                         actions.push(Action::MovePin { from: index, to: index - 1 });
                     }
-                    if index + 1 < count && menu_entry(ui, glyph::RIGHT, "Move right") {
+                    if index + 1 < pins.len() && menu_entry(ui, glyph::RIGHT, "Move right") {
                         actions.push(Action::MovePin { from: index, to: index + 1 });
                     }
-                    if menu_entry(ui, glyph::UNPIN, "Unpin") {
-                        actions.push(Action::TogglePin { name: pin.name.clone(), target: pin.target.clone() });
-                    }
+                    pin_entry(ui, &pin.name, &pin.target, true, actions);
                 });
             }
         });
@@ -647,7 +652,6 @@ impl AnswerFrame {
 
 /// The answer laid out for a frame of a given width.
 struct AnswerLayout {
-    card: AnswerCard,
     frame: AnswerFrame,
     text: Arc<Galley>,
     colour: Color32,
@@ -664,8 +668,8 @@ struct AnswerLayout {
 }
 
 fn lay_out_answer(app: &LauncherApp, ui: &Ui, width: f32, frame: AnswerFrame) -> Option<AnswerLayout> {
-    let card = app.answer.clone()?;
-    let (body, colour) = answer_body(&card, app.palette);
+    let card = app.answer.as_ref()?;
+    let (body, colour) = reply_text(&card.text, &card.state, app.palette);
     let padding = frame.padding();
     let text = ui.painter().layout(body, theme::text(14.0), colour, width - 2.0 * padding.x);
     let settled_height = (ANSWER_LABEL_HEIGHT + text.size().y + 2.0 * padding.y).clamp(frame.min_height(), ANSWER_MAX_HEIGHT);
@@ -680,20 +684,21 @@ fn lay_out_answer(app: &LauncherApp, ui: &Ui, width: f32, frame: AnswerFrame) ->
         AnswerFrame::InPanel => settled_height,
     };
     let opacity = motion::ease_from(ctx, id.with("opacity"), 0.0, 1.0, motion::NORMAL);
-    Some(AnswerLayout { card, frame, text, colour, height, next_height, settled_height, opacity })
+    Some(AnswerLayout { frame, text, colour, height, next_height, settled_height, opacity })
 }
 
 /// Draws the answer in `rect`: its frame, the model's name, a copy button, and the text
 /// (scrolling when it is taller than the frame allows). Clicking it opens a chat.
 /// `next_frame` is where the frame will be a frame from now.
 fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect, answer: AnswerLayout, actions: &mut Vec<Action>) {
+    let Some(card) = &app.answer else { return };
+    let (opens_chat, has_text, copied_at) = (opens_chat(card), !card.text.trim().is_empty(), card.copied_at);
+    let waiting = card.state == AnswerState::Waiting;
     let p = app.palette;
     let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect));
     ui.multiply_opacity(answer.opacity);
     // While the card grows, its text is cut off at its edge.
     ui.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
-    let card = &answer.card;
-    let opens_chat = opens_chat(card);
     let response = ui.interact(rect, Id::unique("answer-card"), if opens_chat { Sense::click() } else { Sense::hover() });
     if opens_chat && response.hovered() && app.pointer_moved_since_shown && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
         app.active_shape = ActiveShape::AnswerCard;
@@ -709,19 +714,17 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
             ui.painter().add(shape);
         }
         AnswerFrame::InPanel if selected => {
-            ui.painter().add(selection_highlight(p, rect, 0.0));
+            ui.painter().add(widgets::highlight(p, rect, INNER_RADIUS, 0.0));
         }
         AnswerFrame::InPanel => {
             ui.painter().rect_filled(rect, CornerRadius::same(INNER_RADIUS), p.surface);
         }
     }
 
-    let has_text = !card.text.trim().is_empty();
     let inner = rect.shrink2(answer.frame.padding());
     ui.painter().text(inner.left_top(), Align2::LEFT_TOP, MODEL_NAME, theme::semibold(11.0), p.text_faint);
 
-    // The copy button, at the top right, is added after the card so it takes clicks
-    // over it.
+    // Added after the card, so it takes the clicks over it.
     let mut hint_right = inner.right();
     if has_text {
         let copy_rect = Rect::from_center_size(pos2(inner.right() - 7.0, inner.top() + 7.0), vec2(24.0, 24.0));
@@ -732,7 +735,7 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
         }
         hint_right = copy_rect.left() - 4.0;
     }
-    let copied_for = card.copied_at.map(|t| t.elapsed()).filter(|e| *e < COPIED_NOTICE);
+    let copied_for = copied_at.map(|t| t.elapsed()).filter(|e| *e < COPIED_NOTICE);
     let hint = match copied_for {
         Some(_) => "Copied",
         None if opens_chat && selected => "Enter to chat",
@@ -749,7 +752,7 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
     let (text, colour) = (answer.text, answer.colour);
     if text.size().y <= settled_body_height + 0.5 {
         let mut painter = ui.painter().clone();
-        if matches!(card.state, AnswerState::Waiting) {
+        if waiting {
             let time = ui.input(|i| i.time) as f32;
             painter.multiply_opacity(0.55 + 0.45 * (time * 3.0).cos().abs());
             ui.ctx().request_repaint();
@@ -768,11 +771,6 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
     if response.clicked() {
         actions.push(Action::OpenChat);
     }
-}
-
-/// What the answer card says, and in which colour.
-fn answer_body(card: &AnswerCard, p: theme::Palette) -> (String, Color32) {
-    reply_text(&card.text, &card.state, p)
 }
 
 /// What a reply from Claude shows as it arrives and once it has ended, and in which

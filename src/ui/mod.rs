@@ -1,29 +1,34 @@
-//! The launcher window: state, show/hide, search and actions. Drawing lives in
-//! `search_view` and `settings_view`.
+//! The launcher window: its state, showing and hiding, and carrying out what the views
+//! ask for. Drawing lives in the `*_view` modules.
 
 mod chat_view;
 pub mod motion;
+mod search;
 mod search_view;
 mod settings_view;
+mod test_mode;
 pub mod theme;
 mod widgets;
 
+pub use test_mode::TestMode;
+
 use crate::{
-    answers::{self, AnswerEnd, Answers, Speaker, Turn, Update as AnswerUpdate},
+    answers::{self, AnswerEnd, Answers, Update as AnswerUpdate},
     api_key,
-    config::{AnswerPosition, Backdrop, Config, LaunchHistory, LaunchTarget},
-    file_search::{FileHit, FileSearch, FileSource, SearchOutcome, SearchRequest},
+    config::{self, AnswerPosition, Backdrop, Config, LaunchHistory, LaunchTarget},
+    file_search::{FileSearch, SearchOutcome},
     glass::{Glass, GlassShape, Tint},
     hotkey,
     icons::IconCache,
-    ranking::{self, ResultKind},
     shell::{self, InstalledApp},
     shortcut::RecordingOutcome,
     dismiss, event_log,
     signal::{self, HideReason},
-    test_control::{Command, TestControl},
+    test_control::TestControl,
     window,
 };
+use chat_view::Chat;
+use search::{Search, Sources};
 use eframe::egui;
 use std::{
     collections::HashMap,
@@ -36,26 +41,10 @@ use windows::Win32::Foundation::HWND;
 const ASK_AFTER_PAUSE: Duration = Duration::from_millis(450);
 /// The installed-apps list is re-read when the launcher is shown after this long.
 const APP_LIST_MAX_AGE: Duration = Duration::from_secs(10 * 60);
-/// Everything is asked only once the query is at least this long.
-const MIN_FILE_QUERY_CHARS: usize = 2;
-/// File results with the same name, beyond this many, are left out.
-const MAX_FILES_WITH_SAME_NAME: usize = 2;
-/// Results listed under the Pinned settings page's search box.
-/// Rows the Pinned settings page's search shows at once, at most.
-pub const PIN_SEARCH_ROWS_SHOWN: usize = 5;
 /// After showing, keep trying to take focus for this long.
 pub const FOCUS_ATTEMPT_WINDOW: Duration = Duration::from_millis(600);
 /// Time between attempts to take focus.
 const FOCUS_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-
-#[derive(Clone, Debug)]
-pub struct ResultItem {
-    pub title: String,
-    pub subtitle: String,
-    pub kind: ResultKind,
-    pub target: LaunchTarget,
-    pub score: i32,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -116,20 +105,6 @@ pub fn window_width(content_width: f32) -> f32 {
     content_width + 2.0 * EDGE_MARGIN
 }
 
-/// Test mode (`--test`): see `main.rs` and `test_control`.
-#[derive(Clone, Copy, Debug)]
-pub struct TestMode {
-    /// Screen pixel of the window's top-left corner.
-    pub position: (i32, i32),
-}
-
-/// A test command waiting for the launcher to settle before it is answered.
-struct PendingReply {
-    /// The frame in which the launcher was last seen settled; the reply goes out in the
-    /// next frame, by which time that frame is on screen.
-    settled_in_frame: Option<u64>,
-}
-
 /// Something the user asked for while a view was being drawn, carried out after.
 pub enum Action {
     Launch(LaunchTarget),
@@ -139,7 +114,7 @@ pub enum Action {
     TogglePin { name: String, target: LaunchTarget },
     MovePin { from: usize, to: usize },
     OpenSettings,
-    CloseSettings,
+    BackToSearch,
     Hide,
     /// Asks Claude about the query (Tab).
     Ask,
@@ -147,7 +122,6 @@ pub enum Action {
     CopyText(String),
     /// Opens the chat that continues from the answer card.
     OpenChat,
-    CloseChat,
     /// Sends the chat's reply box.
     SendChat,
     SaveApiKey(String),
@@ -167,65 +141,6 @@ pub enum AnswerState {
     Ended(AnswerEnd),
 }
 
-/// A chat with Claude that began with the answer card's question and answer.
-pub struct Chat {
-    pub messages: Vec<ChatMessage>,
-    /// What is typed in the reply box.
-    pub draft: String,
-    /// Moves keyboard focus to the reply box on the next frame.
-    pub focus_draft: bool,
-}
-
-pub struct ChatMessage {
-    pub speaker: Speaker,
-    pub text: String,
-    /// Always ended for your messages.
-    pub state: AnswerState,
-    /// The request Claude's message comes from.
-    request_id: u64,
-}
-
-impl Chat {
-    fn from_card(card: &AnswerCard) -> Self {
-        let question = ChatMessage { speaker: Speaker::You, text: card.question.clone(), state: AnswerState::Ended(AnswerEnd::Complete), request_id: 0 };
-        let answer = ChatMessage { speaker: Speaker::Claude, text: card.text.clone(), state: card.state.clone(), request_id: card.request_id };
-        Self { messages: vec![question, answer], draft: String::new(), focus_draft: true }
-    }
-
-    pub fn reply_arriving(&self) -> bool {
-        self.messages.last().is_some_and(|m| m.speaker == Speaker::Claude && !matches!(m.state, AnswerState::Ended(_)))
-    }
-
-    fn message_from_request(&mut self, id: u64) -> Option<&mut ChatMessage> {
-        self.messages.iter_mut().find(|m| m.speaker == Speaker::Claude && m.request_id == id)
-    }
-
-    /// The conversation to send: every exchange Claude answered, and your last message.
-    /// An exchange whose reply failed or was declined is left out, so yours and
-    /// Claude's messages alternate.
-    fn conversation(&self) -> Vec<Turn> {
-        let mut turns = Vec::new();
-        let mut unanswered: Option<&ChatMessage> = None;
-        for message in &self.messages {
-            match message.speaker {
-                Speaker::You => unanswered = Some(message),
-                Speaker::Claude => {
-                    let answered = matches!(message.state, AnswerState::Ended(AnswerEnd::Complete | AnswerEnd::CutOff))
-                        && !message.text.trim().is_empty();
-                    if let (Some(yours), true) = (unanswered.take(), answered) {
-                        turns.push(Turn { speaker: Speaker::You, text: yours.text.clone() });
-                        turns.push(Turn { speaker: Speaker::Claude, text: message.text.trim().to_string() });
-                    }
-                }
-            }
-        }
-        if let Some(yours) = unanswered {
-            turns.push(Turn { speaker: Speaker::You, text: yours.text.clone() });
-        }
-        turns
-    }
-}
-
 #[derive(Clone)]
 pub struct AnswerCard {
     pub question: String,
@@ -235,14 +150,6 @@ pub struct AnswerCard {
     pub state: AnswerState,
     /// When the card was last clicked to copy the answer.
     pub copied_at: Option<Instant>,
-}
-
-/// State of the file search for the query on screen.
-pub enum FileSearchStatus {
-    Off,
-    Searching,
-    Done,
-    Unavailable(String),
 }
 
 pub struct LauncherApp {
@@ -267,36 +174,22 @@ pub struct LauncherApp {
     apps_incoming: Option<Receiver<Vec<InstalledApp>>>,
 
     file_search: FileSearch,
-    /// Which search found the files on screen.
-    files_from: Option<FileSource>,
     /// Why the last file search did not use Everything though it is turned on.
     pub everything_problem: Option<String>,
-    /// Hits for the newest query Everything has answered.
-    file_hits: Vec<FileHit>,
-    pub file_status: FileSearchStatus,
-    query_id: u64,
-
     pub icons: IconCache,
-
-    pub query: String,
-    /// The query `results` were computed for.
-    results_query: String,
-    pub results: Vec<ResultItem>,
-    /// Highlighted result, or highlighted pinned tile when the query is empty.
-    pub selected: usize,
+    /// The search box; its highlighted result is the highlighted pinned tile while it is
+    /// empty.
+    pub search: Search,
+    /// The Pinned settings page's search box.
+    pub pin_search: Search,
     /// Which shape holds the highlight, and gets the accent outline.
     pub active_shape: ActiveShape,
     pub view: View,
     pub settings_page: settings_view::Page,
 
     visible: bool,
-    shown_at: Instant,
-    /// Set once the window is in front after showing, or `FOCUS_ATTEMPT_WINDOW` has passed.
-    done_asking_for_focus: bool,
-    focus_attempts: u32,
-    last_focus_attempt: Instant,
-    /// Whether this showing has tried taking focus with Alt held (see `window::take_focus`).
-    tried_focus_with_alt: bool,
+    /// Taking focus after this showing; None once done.
+    focus: Option<FocusAttempts>,
     pub focus_query_next_frame: bool,
     /// Test mode: input held back for the next frame (a click's release).
     test_input_next_frame: Vec<egui::Event>,
@@ -336,21 +229,8 @@ pub struct LauncherApp {
     pub api_key_saved: bool,
     /// Why the last attempt to save a key failed.
     pub api_key_error: Option<String>,
-    /// What is typed in the Pinned settings page's search box.
-    pub pin_search: String,
-    /// The `pin_search` that `pin_search_results` are for.
-    pin_search_done_for: String,
-    /// The highlighted row of the Pinned page's search.
-    pub pin_search_selected: usize,
     /// The pin being dragged on the Pinned settings page.
     pub dragged_pin: Option<settings_view::DraggedPin>,
-    pub pin_search_results: Vec<ResultItem>,
-    pin_file_hits: Vec<FileHit>,
-    /// The Everything search for `pin_search`, and whether its answer is still to come.
-    pin_file_search_id: u64,
-    pin_file_search_pending: bool,
-    /// The last id given to an Everything search, by either search box.
-    last_search_id: u64,
     /// The next shortcut pressed becomes the launch shortcut (`hotkey::start_recording`).
     pub recording_shortcut: bool,
     /// Why the last shortcut recorded was not used.
@@ -365,7 +245,7 @@ pub struct LauncherApp {
 
     test_mode: Option<TestMode>,
     test_control: Option<TestControl>,
-    pending_reply: Option<PendingReply>,
+    pending_reply: Option<test_mode::PendingReply>,
     /// `unsettled_reasons` at the end of the last frame drawn while a command waited.
     waiting_for: Vec<&'static str>,
     frame_number: u64,
@@ -374,13 +254,13 @@ pub struct LauncherApp {
 impl LauncherApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        config: Config,
         show_on_start: bool,
         first_query: Option<String>,
         test_mode: Option<TestMode>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
         signal::set_ui_context(ctx.clone());
-        let config = Config::load();
         let hwnd = window::hwnd_from(cc);
         let mut glass = None;
         if let Some(hwnd) = hwnd {
@@ -418,7 +298,6 @@ impl LauncherApp {
             apps_loaded_at: None,
             apps_incoming: None,
             file_search: FileSearch::spawn(wake.clone()),
-            files_from: None,
             everything_problem: None,
             answers: Answers::spawn(test_mode.is_some(), wake.clone()),
             answer: None,
@@ -431,36 +310,19 @@ impl LauncherApp {
             api_key_saved: api_key::read().is_some(),
             api_key_error: None,
             recording_shortcut: false,
-            pin_search: String::new(),
-            pin_search_done_for: String::new(),
-            pin_search_selected: 0,
             dragged_pin: None,
-            pin_search_results: Vec::new(),
-            pin_file_hits: Vec::new(),
-            pin_file_search_id: 0,
-            pin_file_search_pending: false,
-            last_search_id: 0,
             recorded_shortcut_problem: None,
             window_shift_right: None,
             settings_scroll: 0.0,
             settings_scrolling: false,
-            file_hits: Vec::new(),
-            file_status: FileSearchStatus::Off,
-            query_id: 0,
             icons: IconCache::spawn(wake),
-            query: String::new(),
-            results_query: String::new(),
-            results: Vec::new(),
-            selected: 0,
+            search: Search::default(),
+            pin_search: Search::default(),
             active_shape: ActiveShape::SearchBox,
             view: View::Search,
             settings_page: settings_view::Page::General,
             visible: false,
-            shown_at: Instant::now(),
-            done_asking_for_focus: true,
-            focus_attempts: 0,
-            last_focus_attempt: Instant::now(),
-            tried_focus_with_alt: false,
+            focus: None,
             focus_query_next_frame: false,
             test_input_next_frame: Vec::new(),
             last_height: 0.0,
@@ -508,11 +370,9 @@ impl LauncherApp {
             "shown by {trigger}; {} was in front",
             event_log::describe_window(window::foreground_window())
         ));
-        self.query = self.first_query.take().unwrap_or_default();
-        self.results_query = String::from("\u{0}"); // forces a recompute
-        self.pin_search.clear();
+        self.search.reset(self.first_query.take().unwrap_or_default());
+        self.pin_search.reset(String::new());
         self.dragged_pin = None;
-        self.selected = 0;
         self.active_shape = ActiveShape::SearchBox;
         self.view = View::Search;
         self.drawn_view = View::Search;
@@ -530,8 +390,8 @@ impl LauncherApp {
                 Some(test) => window::place_at(hwnd, test.position),
                 None => window::place_on_cursor_monitor(hwnd, (search_view::ANSWER_SPACE * ctx.pixels_per_point()).round() as i32),
             }
-            // What the shapes can cover: the room above the search box only when the card
-            // goes there.
+            // The screen behind what the shapes can cover: the room above the search box
+            // only when the card goes there.
             let room = search_view::ANSWER_SPACE;
             let tallest = search_view::tallest_height(self.config.search.rows_shown);
             let (from_top, height) = if self.answers_above_search() { (0.0, room + tallest) } else { (room, tallest + self.answer_room()) };
@@ -539,21 +399,9 @@ impl LauncherApp {
             self.brightness_behind = window::brightness_behind(hwnd, pixels(from_top), pixels(height));
         }
         self.refresh_palette(ctx);
-        // Shown without activating, and focus is then taken by `take_focus_after_showing`
-        // in this same frame. egui's Visible command shows the window with an activating
-        // show, which Windows refuses from a background process; while it was refused,
-        // the window showed a title bar. egui's Focus command is not used either: winit
-        // presses Alt for it, which reaches whichever window is in front.
-        match self.hwnd {
-            Some(hwnd) => window::set_visible_without_activating(hwnd, true),
-            None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true)),
-        }
-        self.visible = true;
-        self.shown_at = Instant::now();
-        self.done_asking_for_focus = self.test_mode.is_some();
-        self.focus_attempts = 0;
-        self.tried_focus_with_alt = false;
-        window::report_frame_messages_again();
+        self.set_window_visible(ctx, true);
+        let now = Instant::now();
+        self.focus = self.test_mode.is_none().then_some(FocusAttempts { shown_at: now, last: now, count: 0, tried_with_alt: false });
         // A request left from before this showing is stale.
         let _ = signal::take_hide_request();
         if self.test_mode.is_none() && self.config.behaviour.hide_when_focus_lost {
@@ -572,29 +420,35 @@ impl LauncherApp {
         self.recorded_shortcut_problem = None;
         self.answers.stop();
         self.answer = None;
-        if let Some(message) = self.chat.as_mut().and_then(|c| c.messages.last_mut()).filter(|m| !matches!(m.state, AnswerState::Ended(_))) {
-            message.state = AnswerState::Ended(if message.text.trim().is_empty() {
-                AnswerEnd::Failed("Stopped when the launcher closed.".into())
-            } else {
-                AnswerEnd::CutOff
-            });
+        if let Some(chat) = &mut self.chat {
+            chat.stop_reply();
         }
-        match self.hwnd {
-            Some(hwnd) => window::set_visible_without_activating(hwnd, false),
-            None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
-        }
-        self.visible = false;
+        self.set_window_visible(ctx, false);
         // Otherwise the last shapes would show for a frame before the next ones are set.
         if let Some(glass) = &mut self.glass {
             glass.clear();
         }
-        if let Some(hwnd) = self.hwnd {
-            window::clip_to_shapes(hwnd, &[]);
+        self.clip_windows(Vec::new());
+    }
+
+    /// Shows or hides the window without activating it; `take_focus_after_showing` takes
+    /// focus. Windows refuses an activating show from a background process.
+    fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
+        match self.hwnd {
+            Some(hwnd) => window::set_visible_without_activating(hwnd, visible),
+            None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible)),
         }
-        if let Some(glass) = &self.glass {
-            window::clip_to_shapes(glass.window(), &[]);
+        self.visible = visible;
+    }
+
+    /// Clips the window, and the glass window under it, to `clip`; clicks outside it reach
+    /// the windows behind.
+    fn clip_windows(&mut self, clip: Vec<window::RoundedRect>) {
+        let windows = self.hwnd.into_iter().chain(self.glass.as_ref().map(Glass::window));
+        for hwnd in windows {
+            window::clip_to_shapes(hwnd, &clip);
         }
-        self.window_clip.clear();
+        self.window_clip = clip;
     }
 
     fn refresh_palette(&mut self, ctx: &egui::Context) {
@@ -605,10 +459,9 @@ impl LauncherApp {
         }
     }
 
-    /// A shape with glass behind it: its tint, and `outline` inside its edge. egui does
-    /// not draw a shape's fill under an inside outline, so the tint is a separate shape
-    /// that reaches the edge. With glass, the glass window draws the tint, under the same
-    /// edge as the blur.
+    /// A shape with glass behind it, and `outline` inside its edge. The glass window draws
+    /// the tint; without glass, the tint is a shape of its own reaching the edge, since egui
+    /// draws no fill under an inside outline.
     pub fn glass_shape(&mut self, rect: egui::Rect, corner_radius: f32, outline: egui::Stroke) -> egui::Shape {
         self.moving_glass_shape(rect, rect, corner_radius, outline)
     }
@@ -661,96 +514,35 @@ impl LauncherApp {
             glass.set_shapes(&glass_shapes, Tint { r, g, b, a });
         }
 
-        let menu_radius = ctx.global_style().visuals.menu_corner_radius.nw as f32;
         // A new region takes effect a frame after what egui drew with it, so while shapes
-        // move the window is clipped only to its rectangle (nothing is drawn around the
-        // shapes), and to the shapes again once nothing moves.
+        // move the window is clipped only to its rectangle.
         let clip = if motion::moving(ctx) {
-            let whole = ctx.input(|i| i.content_rect());
-            vec![to_pixels(whole, 0.0)]
+            vec![to_pixels(ctx.input(|i| i.content_rect()), 0.0)]
         } else {
-            self.window_clip_for(ctx, shapes, menu_radius, to_pixels)
+            let menu_radius = f32::from(ctx.global_style().visuals.menu_corner_radius.nw);
+            shapes.into_iter().chain(popups(ctx).into_iter().map(|rect| to_pixels(rect, menu_radius))).collect()
         };
         if clip != self.window_clip {
-            if let Some(hwnd) = self.hwnd {
-                window::clip_to_shapes(hwnd, &clip);
-            }
-            // So that clicks around the shapes reach the windows behind, not the glass.
-            if let Some(glass) = &self.glass {
-                window::clip_to_shapes(glass.window(), &clip);
-            }
-            self.window_clip = clip;
+            self.clip_windows(clip);
         }
-    }
-
-    /// The shapes, and any open menus and tooltips.
-    fn window_clip_for(
-        &self,
-        ctx: &egui::Context,
-        shapes: Vec<window::RoundedRect>,
-        menu_radius: f32,
-        to_pixels: impl Fn(egui::Rect, f32) -> window::RoundedRect,
-    ) -> Vec<window::RoundedRect> {
-        let mut clip = shapes;
-        ctx.memory(|memory| {
-            for layer in memory.areas().visible_layer_ids() {
-                if matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip) {
-                    if let Some(rect) = memory.area_rect(layer.id) {
-                        clip.push(to_pixels(rect, menu_radius));
-                    }
-                }
-            }
-        });
-        clip
     }
 
     fn receive_background_work(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.apps_incoming {
-            if let Ok(apps) = rx.try_recv() {
-                self.apps = apps;
-                self.apps_loaded_at = Some(Instant::now());
-                self.apps_incoming = None;
-                self.results_query = String::from("\u{0}");
-                self.pin_search_done_for = String::from("\u{0}");
-            }
+        if let Some(apps) = self.apps_incoming.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.apps = apps;
+            self.apps_loaded_at = Some(Instant::now());
+            self.apps_incoming = None;
+            self.search.search_again();
+            self.pin_search.search_again();
         }
-        let mut file_results_changed = false;
-        let mut pin_file_results_changed = false;
         for outcome in self.file_search.outcomes.try_iter() {
             if let SearchOutcome::Hits { everything_problem, .. } = &outcome {
                 self.everything_problem = everything_problem.clone();
             }
-            match outcome {
-                SearchOutcome::Hits { query_id, hits, .. } if query_id == self.pin_file_search_id => {
-                    self.pin_file_hits = hits;
-                    self.pin_file_search_pending = false;
-                    pin_file_results_changed = true;
-                }
-                SearchOutcome::Unavailable { query_id, .. } if query_id == self.pin_file_search_id => {
-                    self.pin_file_hits.clear();
-                    self.pin_file_search_pending = false;
-                    pin_file_results_changed = true;
-                }
-                SearchOutcome::Hits { query_id, hits, source, .. } if query_id == self.query_id => {
-                    self.file_hits = hits;
-                    self.files_from = Some(source);
-                    self.file_status = FileSearchStatus::Done;
-                    file_results_changed = true;
-                }
-                SearchOutcome::Unavailable { query_id, reason } if query_id == self.query_id => {
-                    self.file_hits.clear();
-                    self.files_from = None;
-                    self.file_status = FileSearchStatus::Unavailable(reason);
-                    file_results_changed = true;
-                }
-                _ => {} // answer to an older query
+            let sources = Sources { apps: &self.apps, history: &self.history, pins: &self.config.pinned };
+            if let Some(search) = [&mut self.search, &mut self.pin_search].into_iter().find(|s| s.answered_by(&outcome)) {
+                search.take_files(outcome, &sources);
             }
-        }
-        if file_results_changed {
-            self.rebuild_results();
-        }
-        if pin_file_results_changed {
-            self.rebuild_pin_search_results();
         }
         self.icons.receive(ctx);
         for update in self.answers.updates.try_iter() {
@@ -806,7 +598,7 @@ impl LauncherApp {
             && settings.ask_automatically
             && !self.no_key_found
             && self.answer.is_none()
-            && answers::looks_like_question(&self.query)
+            && answers::looks_like_question(&self.search.text)
     }
 
     fn ask_once_typing_pauses(&mut self, ctx: &egui::Context) {
@@ -822,7 +614,7 @@ impl LauncherApp {
     }
 
     fn ask(&mut self) {
-        let question = self.query.trim().to_string();
+        let question = self.search.text.trim().to_string();
         if question.is_empty() || !self.config.answers.enabled {
             return;
         }
@@ -830,209 +622,23 @@ impl LauncherApp {
         self.answer = Some(AnswerCard { question, request_id, text: String::new(), state: AnswerState::Waiting, copied_at: None });
     }
 
-    /// Re-ranks apps for the current query and asks Everything for files.
-    fn on_query_changed(&mut self) {
-        self.results_query = self.query.clone();
-        self.selected = 0;
+    fn start_search(&mut self) {
+        let sources = Sources { apps: &self.apps, history: &self.history, pins: &self.config.pinned };
+        self.search.start(&mut self.file_search, &self.config.search, &sources);
         self.active_shape = ActiveShape::SearchBox;
         self.query_changed_at = Instant::now();
-        let question = self.query.trim().to_string();
-        if let Some(card) = &self.answer {
-            if card.question != question {
-                if !matches!(card.state, AnswerState::Ended(_)) {
-                    self.answers.stop();
-                }
-                self.answer = self.answered.get(&question).cloned();
+        let question = self.search.text.trim();
+        if self.answer.as_ref().is_none_or(|card| card.question != question) {
+            if self.answer.as_ref().is_some_and(|card| !matches!(card.state, AnswerState::Ended(_))) {
+                self.answers.stop();
             }
-        } else {
-            self.answer = self.answered.get(&question).cloned();
+            self.answer = self.answered.get(question).cloned();
         }
-        let request = self.file_search_request(self.query.trim());
-        self.query_id = self.new_search_id();
-        match request {
-            Some(request) => {
-                self.file_search.search(SearchRequest { query_id: self.query_id, ..request });
-                self.file_status = FileSearchStatus::Searching;
-            }
-            None => {
-                self.file_hits.clear();
-                self.files_from = None;
-                self.file_status = FileSearchStatus::Off;
-            }
-        }
-        // Until Everything answers, the previous file hits stay, re-scored against the
-        // new query, so the list does not flicker on every keystroke.
-        self.rebuild_results();
     }
 
-    fn new_search_id(&mut self) -> u64 {
-        self.last_search_id += 1;
-        self.last_search_id
-    }
-
-    /// The file search for `query`, without its id; None when it is too short for one.
-    fn file_search_request(&self, query: &str) -> Option<SearchRequest> {
-        let search = &self.config.search;
-        (query.chars().count() >= MIN_FILE_QUERY_CHARS).then(|| SearchRequest {
-            query_id: 0,
-            text: query.to_string(),
-            excluded_paths: search.excluded_paths.clone(),
-            everything_instance: search.everything_enabled.then(|| search.everything_instance.clone()),
-        })
-    }
-
-    /// Runs the Pinned settings page's search when its text has changed.
-    fn update_pin_search(&mut self) {
-        if self.pin_search == self.pin_search_done_for {
-            return;
-        }
-        self.pin_search_selected = 0;
-        self.pin_search_done_for = self.pin_search.clone();
-        let query = self.pin_search.trim().to_string();
-        let request = self.file_search_request(&query);
-        self.pin_file_search_id = self.new_search_id();
-        self.pin_file_search_pending = request.is_some();
-        match request {
-            Some(request) => self.file_search.search(SearchRequest { query_id: self.pin_file_search_id, ..request }),
-            None => self.pin_file_hits.clear(),
-        }
-        self.rebuild_pin_search_results();
-    }
-
-    fn rebuild_pin_search_results(&mut self) {
-        let query = self.pin_search.trim().to_string();
-        self.pin_search_results = self.search_results(&query, &self.pin_file_hits);
-        self.pin_search_selected = self.pin_search_selected.min(self.pin_search_results.len().saturating_sub(1));
-    }
-
-    fn rebuild_results(&mut self) {
-        let query = self.query.trim().to_string();
-        self.results = self.search_results(&query, &self.file_hits);
-        self.selected = self.selected.min(self.results.len().saturating_sub(1));
-    }
-
-    /// What the search shows for `query`: matching pins first, then the rest, ranked.
-    fn search_results(&self, query: &str, file_hits: &[FileHit]) -> Vec<ResultItem> {
-        let mut results = self.ranked_results(query, file_hits);
-        if query.is_empty() {
-            return results;
-        }
-        let pins_first = self.pins_containing(query, &results);
-        results.retain(|r| !pins_first.iter().any(|pin| pin.target == r.target));
-        results.splice(0..0, pins_first);
-        results
-    }
-
-    /// Apps and files matching `query`, best first; past the first few files of one name,
-    /// its copies come last.
-    fn ranked_results(&self, query: &str, file_hits: &[FileHit]) -> Vec<ResultItem> {
-        let mut results = Vec::new();
-        if query.is_empty() {
-            return results;
-        }
-        let uses_search_syntax = query.contains([':', '"', '|', '<', '>', '!', '*', '?', '\\']);
-
-        for app in &self.apps {
-            if let Some(score) = ranking::name_match_score(&app.name, query) {
-                results.push(ResultItem {
-                    title: app.name.clone(),
-                    subtitle: app.location.clone().unwrap_or_default(),
-                    kind: ResultKind::App,
-                    score: score + ranking::history_bonus(self.history.get(&app.target)),
-                    target: app.target.clone(),
-                });
-            }
-        }
-        let app_paths: std::collections::HashSet<String> = results
-            .iter()
-            .filter_map(|r| r.target.file_path().map(|p| p.to_lowercase()))
-            .collect();
-        // Steam's Start menu shortcuts are "<game name>.url" files.
-        let steam_shortcut_names: std::collections::HashSet<String> = results
-            .iter()
-            .filter(|r| matches!(r.target, LaunchTarget::SteamGame { .. }))
-            .map(|r| format!("{}.url", r.title.to_lowercase()))
-            .collect();
-
-        for hit in file_hits {
-            if app_paths.contains(&hit.full_path.to_lowercase()) || steam_shortcut_names.contains(&hit.name.to_lowercase()) {
-                continue;
-            }
-            let score = if query.contains('\\') {
-                ranking::typed_path_score(&hit.full_path, query)
-            } else {
-                ranking::file_name_score(&hit.name, query)
-                    .or_else(|| ranking::contains_every_word(&hit.full_path, query).then_some(ranking::PATH_MATCH_SCORE))
-            };
-            // Other search syntax matches in ways the scorers cannot see.
-            let name_score = match score {
-                Some(s) => s,
-                None if uses_search_syntax => 400,
-                None => continue,
-            };
-            let kind = if hit.is_folder { ResultKind::Folder } else { ResultKind::File };
-            let target = LaunchTarget::Path { path: hit.full_path.clone() };
-            let folder = hit.full_path.rsplit_once('\\').map_or("", |(dir, _)| dir).to_string();
-            results.push(ResultItem {
-                title: hit.name.clone(),
-                subtitle: folder,
-                kind,
-                score: name_score
-                    + ranking::kind_adjustment(kind)
-                    + ranking::everything_opened_bonus(hit.opened_count)
-                    + ranking::history_bonus(self.history.get(&target)),
-                target,
-            });
-        }
-        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.len().cmp(&b.title.len())));
-        // Copies of one file name in many folders would fill the top of the list: the best
-        // few stay in place, and the rest go after everything else.
-        let mut copies_seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        let (mut in_place, later_copies): (Vec<ResultItem>, Vec<ResultItem>) = results.into_iter().partition(|r| {
-            if r.kind == ResultKind::App {
-                return true;
-            }
-            let seen = copies_seen.entry(r.title.to_lowercase()).or_default();
-            *seen += 1;
-            *seen <= MAX_FILES_WITH_SAME_NAME
-        });
-        in_place.extend(later_copies);
-        in_place
-    }
-
-    /// Pins whose name contains every word of the query, as results to show above all
-    /// others: the best name match first, then in pin order. A pinned file is listed even
-    /// when Everything did not return it (it is not asked for one-letter queries).
-    fn pins_containing(&self, query: &str, ranked: &[ResultItem]) -> Vec<ResultItem> {
-        let mut found: Vec<(i32, ResultItem)> = self
-            .config
-            .pinned
-            .iter()
-            .filter(|pin| ranking::contains_every_word(&pin.name, query))
-            .map(|pin| (ranking::name_match_score(&pin.name, query).unwrap_or(0), self.pin_as_result(pin, ranked)))
-            .collect();
-        // Stable, so equal scores keep the pins' order.
-        found.sort_by(|a, b| b.0.cmp(&a.0));
-        found.into_iter().map(|(_, item)| item).collect()
-    }
-
-    /// The pin as the search would show it: the same row when the search found it (it is
-    /// among `found`).
-    fn pin_as_result(&self, pin: &crate::config::PinnedItem, found: &[ResultItem]) -> ResultItem {
-        if let Some(found) = found.iter().find(|r| r.target == pin.target) {
-            return found.clone();
-        }
-        let (kind, subtitle) = match &pin.target {
-            LaunchTarget::Path { path } => {
-                let kind = if std::path::Path::new(path).is_dir() { ResultKind::Folder } else { ResultKind::File };
-                (kind, path.rsplit_once('\\').map_or("", |(folder, _)| folder).to_string())
-            }
-            _ => {
-                let location = self.apps.iter().find(|app| app.target == pin.target).and_then(|app| app.location.clone());
-                (ResultKind::App, location.unwrap_or_default())
-            }
-        };
-        ResultItem { title: pin.name.clone(), subtitle, kind, target: pin.target.clone(), score: 0 }
+    fn start_pin_search(&mut self) {
+        let sources = Sources { apps: &self.apps, history: &self.history, pins: &self.config.pinned };
+        self.pin_search.start(&mut self.file_search, &self.config.search, &sources);
     }
 
     fn launch(&mut self, ctx: &egui::Context, target: LaunchTarget, as_admin: bool) {
@@ -1063,50 +669,36 @@ impl LauncherApp {
                 self.config.save();
             }
             Action::MovePin { from, to } => {
-                let pins = &mut self.config.pinned;
-                if from < pins.len() && to < pins.len() {
-                    let item = pins.remove(from);
-                    pins.insert(to, item);
-                    self.selected = to;
+                if self.config.move_pin(from, to) {
+                    self.search.selected = to;
                     self.config.save();
                 }
             }
             Action::OpenSettings => self.view = View::Settings,
-            Action::CloseSettings | Action::CloseChat => {
+            Action::BackToSearch => {
                 self.stop_recording_shortcut();
                 self.view = View::Search;
                 self.focus_query_next_frame = true;
             }
             Action::OpenChat => {
                 let Some(card) = &self.answer else { return };
-                let resumes = self.chat.as_ref().is_some_and(|c| c.messages.first().is_some_and(|m| m.text == card.question));
-                if resumes {
-                    if let Some(chat) = &mut self.chat {
-                        chat.focus_draft = true;
-                    }
-                } else {
-                    self.chat = Some(Chat::from_card(card));
+                match &mut self.chat {
+                    Some(chat) if chat.began_with(&card.question) => chat.focus_draft = true,
+                    _ => self.chat = Some(Chat::from_card(card)),
                 }
                 self.chat_messages_when_opened = self.chat.as_ref().map_or(0, |c| c.messages.len());
                 self.view = View::Chat;
             }
             Action::SendChat => {
-                let Some(chat) = &mut self.chat else { return };
-                let text = chat.draft.trim().to_string();
-                if text.is_empty() || chat.reply_arriving() {
-                    return;
+                if let Some(chat) = &mut self.chat {
+                    chat.send_draft(|conversation| self.answers.reply_in_chat(conversation));
                 }
-                chat.draft.clear();
-                chat.focus_draft = true;
-                chat.messages.push(ChatMessage { speaker: Speaker::You, text, state: AnswerState::Ended(AnswerEnd::Complete), request_id: 0 });
-                let request_id = self.answers.reply_in_chat(chat.conversation());
-                chat.messages.push(ChatMessage { speaker: Speaker::Claude, text: String::new(), state: AnswerState::Waiting, request_id });
             }
             Action::CopyText(text) => ctx.copy_text(text),
             Action::Hide => self.hide(ctx, "Escape"),
             Action::Ask => {
                 // A failed answer is asked again; one that arrived or is arriving is kept.
-                let question = self.query.trim();
+                let question = self.search.text.trim();
                 let kept = self.answer.as_ref().is_some_and(|a| {
                     a.question == question && !matches!(a.state, AnswerState::Ended(AnswerEnd::Failed(_) | AnswerEnd::NoKey))
                 });
@@ -1130,7 +722,7 @@ impl LauncherApp {
                 Err(reason) => self.api_key_error = Some(reason),
             },
             Action::RevealSettingsFile => {
-                let path = crate::config::data_dir().join("config.toml").display().to_string();
+                let path = config::config_path().display().to_string();
                 if shell::reveal_in_explorer(&LaunchTarget::Path { path }) {
                     self.hide(ctx, "showed the settings file");
                 }
@@ -1214,8 +806,8 @@ impl LauncherApp {
             shell::set_start_with_windows(config.behaviour.start_with_windows);
         }
         if config.search != previous.search {
-            self.results_query = String::from("\u{0}");
-            self.pin_search_done_for = String::from("\u{0}");
+            self.search.search_again();
+            self.pin_search.search_again();
         }
         if config.search.steam_enabled != previous.search.steam_enabled {
             self.reload_apps(ctx);
@@ -1250,45 +842,40 @@ impl LauncherApp {
     }
 
     /// Asks for focus every frame after showing, until the window is in front or
-    /// `FOCUS_ATTEMPT_WINDOW` has passed, and logs how that went. Hiding when focus is
-    /// lost is `dismiss`'s job.
+    /// `FOCUS_ATTEMPT_WINDOW` has passed, and logs how that went.
     fn take_focus_after_showing(&mut self, ctx: &egui::Context) {
-        let Some(hwnd) = self.hwnd else { return };
-        if self.done_asking_for_focus {
-            return;
-        }
+        let (Some(hwnd), Some(focus)) = (self.hwnd, &mut self.focus) else { return };
         if !window::is_visible(hwnd) {
             ctx.request_repaint();
             return;
         }
-        let since_last = self.last_focus_attempt.elapsed();
-        if self.focus_attempts > 0 && since_last < FOCUS_RETRY_INTERVAL {
+        let since_last = focus.last.elapsed();
+        if focus.count > 0 && since_last < FOCUS_RETRY_INTERVAL {
             ctx.request_repaint_after(FOCUS_RETRY_INTERVAL - since_last);
             return;
         }
-        self.focus_attempts += 1;
-        self.last_focus_attempt = Instant::now();
-        let result = window::take_focus(hwnd, !self.tried_focus_with_alt);
+        focus.count += 1;
+        focus.last = Instant::now();
+        let result = window::take_focus(hwnd, !focus.tried_with_alt);
         if matches!(result, window::FocusResult::TookWithAltHeld | window::FocusResult::Refused) {
-            self.tried_focus_with_alt = true;
+            focus.tried_with_alt = true;
         }
-        let elapsed_ms = self.shown_at.elapsed().as_millis();
+        let elapsed_ms = focus.shown_at.elapsed().as_millis();
+        let attempts = focus.count;
         if result != window::FocusResult::Refused {
-            self.done_asking_for_focus = true;
+            self.focus = None;
             let focus_was_missing = window::take_keyboard_focus(hwnd);
-            if result != window::FocusResult::AlreadyInFront || self.focus_attempts > 1 || focus_was_missing {
+            if result != window::FocusResult::AlreadyInFront || attempts > 1 || focus_was_missing {
                 event_log::write(format_args!(
-                    "window {} on attempt {}, {elapsed_ms} ms after showing{}",
+                    "window {} on attempt {attempts}, {elapsed_ms} ms after showing{}",
                     result.label(),
-                    self.focus_attempts,
                     if focus_was_missing { ", without keyboard focus until given it" } else { "" }
                 ));
             }
-        } else if self.shown_at.elapsed() >= FOCUS_ATTEMPT_WINDOW {
-            self.done_asking_for_focus = true;
+        } else if focus.shown_at.elapsed() >= FOCUS_ATTEMPT_WINDOW {
+            self.focus = None;
             event_log::write(format_args!(
-                "no focus after {} attempts in {elapsed_ms} ms; {} is in front",
-                self.focus_attempts,
+                "no focus after {attempts} attempts in {elapsed_ms} ms; {} is in front",
                 event_log::describe_window(window::foreground_window())
             ));
         } else {
@@ -1302,227 +889,12 @@ impl LauncherApp {
         if !self.visible || self.test_mode.is_some() || !self.config.behaviour.hide_when_focus_lost {
             return;
         }
-        let program = |raw: isize| event_log::describe_window(HWND(raw as *mut _));
+        let describe = |raw: isize| event_log::describe_window(HWND(raw as *mut _));
         let why = match reason {
-            HideReason::ClickedOutside { on } => format!("clicked outside, on {}", program(on)),
-            HideReason::OtherWindowInFront { window } => format!("{} came to the front", program(window)),
+            HideReason::ClickedOutside { on } => format!("clicked outside, on {}", describe(on)),
+            HideReason::OtherWindowInFront { window } => format!("{} came to the front", describe(window)),
         };
         self.hide(ctx, &why);
-    }
-}
-
-/// Test mode: applying control commands and answering them once settled.
-impl LauncherApp {
-    /// Applies waiting control commands; input commands become this frame's input.
-    fn apply_test_commands(&mut self, ctx: &egui::Context, input: &mut Vec<egui::Event>) {
-        let Some(control) = &self.test_control else { return };
-        let commands: Vec<Command> = control.commands.try_iter().collect();
-        input.append(&mut self.test_input_next_frame);
-        for command in commands {
-            match command {
-                Command::Show => {
-                    if !self.visible {
-                        self.show(ctx, "test command");
-                    }
-                }
-                Command::Hide => {
-                    if self.visible {
-                        self.hide(ctx, "test command");
-                    }
-                }
-                Command::Query(text) => {
-                    self.query = text;
-                    self.view = View::Search;
-                }
-                Command::Input(mut events) => {
-                    // A real click's release arrives in a later frame than its press, and a
-                    // slider moves only on a press it sees held.
-                    let release = events.iter().position(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. }));
-                    if let Some(release) = release {
-                        self.test_input_next_frame = events.split_off(release);
-                        ctx.request_repaint();
-                    }
-                    input.extend(events);
-                }
-                Command::ClickTarget { x, y } => {
-                    let (left, top, _, _) = self.hwnd.map(window::screen_rect).unwrap_or_default();
-                    let point = windows::Win32::Foundation::POINT { x: left + x, y: top + y };
-                    let lands = match dismiss::window_outside_launcher_at(point) {
-                        Some(under) => format!("outside, on {}", event_log::program_of(under)),
-                        None => "on the launcher".to_string(),
-                    };
-                    if let Some(control) = &self.test_control {
-                        let _ = control.replies.send(format!("ok click at {x},{y} lands {lands}"));
-                    }
-                    continue;
-                }
-                Command::EndShortcutRecording(outcome) => hotkey::deliver_recording_outcome(outcome),
-                Command::State => {
-                    let reply = format!("ok {}", self.describe_state(ctx));
-                    if let Some(control) = &self.test_control {
-                        let _ = control.replies.send(reply);
-                    }
-                    continue;
-                }
-            }
-            self.pending_reply = Some(PendingReply { settled_in_frame: None });
-            ctx.request_repaint();
-        }
-    }
-
-    pub fn note_settings_scroll(&mut self, offset: f32) {
-        self.settings_scrolling = offset != self.settings_scroll;
-        self.settings_scroll = offset;
-    }
-
-    /// What the launcher is still waiting for before a test command is answered; empty
-    /// once settled.
-    fn unsettled_reasons(&self, ctx: &egui::Context) -> Vec<&'static str> {
-        let window_matches = self.hwnd.is_none_or(|hwnd| {
-            let visible = window::is_visible(hwnd);
-            let (_, _, width, height) = window::screen_rect(hwnd);
-            let points = |pixels: i32| pixels as f32 / ctx.pixels_per_point();
-            visible == self.visible
-                && (!visible || ((points(height) - self.last_height).abs() < 1.5 && (points(width) - self.last_width).abs() < 1.5))
-        });
-        [
-            (self.query != self.results_query, "search to run"),
-            (self.settings_scrolling, "settings to stop scrolling"),
-            (self.apps_incoming.is_some() || self.apps_loaded_at.is_none(), "app list"),
-            (matches!(self.file_status, FileSearchStatus::Searching), "file search"),
-            (self.icons.loading(), "icons"),
-            (self.answer.as_ref().is_some_and(|a| !matches!(a.state, AnswerState::Ended(_))), "answer"),
-            (self.chat.as_ref().is_some_and(|c| c.reply_arriving()), "chat reply"),
-            (self.question_waiting_for_pause(), "pause before asking"),
-            (self.pin_search != self.pin_search_done_for, "pin search to run"),
-            (self.pin_file_search_pending, "pin file search"),
-            (!window_matches, "window size"),
-            (!self.test_input_next_frame.is_empty(), "click release"),
-            (motion::moving(ctx), "animation"),
-            (ctx.will_discard(), "frame discarded"),
-        ]
-        .into_iter()
-        .filter_map(|(waiting, reason)| waiting.then_some(reason))
-        .collect()
-    }
-
-    /// Called at the end of every frame while a command waits for its reply.
-    fn note_whether_settled(&mut self, ctx: &egui::Context) {
-        self.waiting_for = self.unsettled_reasons(ctx);
-        let settled = self.waiting_for.is_empty();
-        let frame = self.frame_number;
-        let Some(pending) = &mut self.pending_reply else { return };
-        if settled {
-            pending.settled_in_frame.get_or_insert(frame);
-            ctx.request_repaint();
-        } else {
-            pending.settled_in_frame = None;
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
-    }
-
-    /// Called at the start of every frame: answers a command once two frames in a row
-    /// have ended settled. One is not enough: an action can switch the view at the end
-    /// of a frame that was settled on the view it drew, and the next frame resizes the
-    /// window for the new one.
-    fn send_settled_reply(&mut self, ctx: &egui::Context) {
-        let ready = self.pending_reply.as_ref().and_then(|p| p.settled_in_frame).is_some_and(|f| f + 1 < self.frame_number);
-        if ready {
-            self.pending_reply = None;
-            let reply = format!("ok {}", self.describe_state(ctx));
-            if let Some(control) = &self.test_control {
-                let _ = control.replies.send(reply);
-            }
-        }
-    }
-
-    fn describe_state(&self, ctx: &egui::Context) -> String {
-        let scale = ctx.pixels_per_point();
-        let (x, y, width, height) = self.hwnd.map(window::screen_rect).unwrap_or_default();
-        let shapes: Vec<String> = self
-            .glass_shapes
-            .iter()
-            .map(|(r, radius)| {
-                format!("{:.0},{:.0},{:.0}x{:.0}/r{:.0}", r.min.x * scale, r.min.y * scale, r.width() * scale, r.height() * scale, radius * scale)
-            })
-            .collect();
-        let view = match self.view {
-            View::Search => "search".to_string(),
-            View::Settings => format!("settings/{}", self.settings_page.name()),
-            View::Chat => "chat".to_string(),
-        };
-        let file_search = match &self.file_status {
-            FileSearchStatus::Off => "off".to_string(),
-            FileSearchStatus::Searching => "searching".to_string(),
-            FileSearchStatus::Done => "done".to_string(),
-            FileSearchStatus::Unavailable(reason) => format!("unavailable({reason})"),
-        };
-        let files_from = match self.files_from {
-            Some(FileSource::Everything) => "everything",
-            Some(FileSource::WindowsSearch) => "windows-search",
-            None => "none",
-        };
-        // The first rows, each as "name | line under it".
-        let rows_of = |items: &[ResultItem]| -> Vec<String> {
-            items.iter().take(12).map(|r| format!("{} | {}", r.title, r.subtitle)).collect()
-        };
-        let dragged_pin = self
-            .dragged_pin
-            .as_ref()
-            .and_then(|dragged| self.config.pinned.iter().find(|p| p.target == dragged.target))
-            .map_or("none", |p| p.name.as_str());
-        let behind = match self.brightness_behind {
-            Some(b) => format!("{:.0}..{:.0}", b.darkest, b.brightest),
-            None => "unknown".into(),
-        };
-        let state_name = |state: &AnswerState| match state {
-            AnswerState::Waiting => "waiting".to_string(),
-            AnswerState::Streaming => "arriving".to_string(),
-            AnswerState::Ended(AnswerEnd::Complete) => "complete".to_string(),
-            AnswerState::Ended(AnswerEnd::CutOff) => "cut-off".to_string(),
-            AnswerState::Ended(AnswerEnd::Declined) => "declined".to_string(),
-            AnswerState::Ended(AnswerEnd::NoKey) => "no-key".to_string(),
-            AnswerState::Ended(AnswerEnd::Failed(reason)) => format!("failed({reason})"),
-        };
-        let answer = match &self.answer {
-            None => "none".to_string(),
-            Some(card) => format!("{} answer_to={:?} answer_text={:?}", state_name(&card.state), card.question, card.text),
-        };
-        let chat = match self.chat.as_ref().and_then(|c| Some((c.messages.len(), c.messages.last()?))) {
-            None => "none".to_string(),
-            Some((count, last)) => {
-                let from = if last.speaker == Speaker::You { "you" } else { "claude" };
-                format!("messages={count} last_from={from} last_state={} last_text={:?}", state_name(&last.state), last.text)
-            }
-        };
-        format!(
-            "visible={} view={view} query={:?} results={} pinned={} selected={} active_shape={} file_search={file_search} \
-             files_from={files_from} everything_problem={:?} result_rows={:?} answer={answer} chat={chat} \
-             waiting_for={:?} launch_with={} recording_shortcut={} shortcut_problem={:?} pin_search={:?} pin_search_results={} \
-             pin_search_rows={:?} pin_search_selected={} pinned_names={:?} dragged_pin={dragged_pin} \
-             theme={} brightness_behind={behind} tint_opacity={:.2} \
-             window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
-            if self.visible { "yes" } else { "no" },
-            self.query,
-            self.results.len(),
-            self.config.pinned.len(),
-            if self.active_shape == ActiveShape::AnswerCard { "answer-card".to_string() } else { self.selected.to_string() },
-            self.active_shape.name(),
-            self.everything_problem.as_deref().unwrap_or("none"),
-            rows_of(&self.results),
-            self.waiting_for,
-            self.config.hotkeys.launch_with,
-            if self.recording_shortcut { "yes" } else { "no" },
-            self.recorded_shortcut_problem.unwrap_or("none"),
-            self.pin_search,
-            self.pin_search_results.len(),
-            rows_of(&self.pin_search_results),
-            self.pin_search_selected,
-            self.config.pinned.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            if self.palette.dark { "dark" } else { "light" },
-            f32::from(self.palette.tint.a()) / 255.0,
-            shapes.join(" "),
-        )
     }
 }
 
@@ -1546,9 +918,6 @@ impl eframe::App for LauncherApp {
             if self.visible { self.hide(ctx, source.label()) } else { self.show(ctx, source.label()) }
         }
         self.hide_when_dismissed(ctx);
-        if let Some(messages) = window::take_frame_messages() {
-            event_log::write(format_args!("window got: {messages}"));
-        }
         if window::take_key_without_focus() {
             event_log::write(format_args!(
                 "a key arrived while the window was in front without keyboard focus; passed on as a plain key, focus given"
@@ -1556,18 +925,19 @@ impl eframe::App for LauncherApp {
         }
         self.receive_background_work(ctx);
         self.receive_recorded_shortcut(ctx);
-        if self.query != self.results_query {
-            self.on_query_changed();
+        if self.search.needs_search() {
+            self.start_search();
         }
-        self.update_pin_search();
+        if self.pin_search.needs_search() {
+            self.start_pin_search();
+        }
         self.ask_once_typing_pauses(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.draw(ui, &ctx);
+        self.draw(ui);
         if self.pending_reply.is_some() {
-            self.note_whether_settled(&ctx);
+            self.note_whether_settled(&ui.ctx().clone());
         }
     }
 
@@ -1577,8 +947,8 @@ impl eframe::App for LauncherApp {
 }
 
 impl LauncherApp {
-    fn draw(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let ctx = ctx.clone();
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         motion::start_frame(&ctx);
         if !self.visible {
             return;
@@ -1626,4 +996,26 @@ impl LauncherApp {
         let around = answer_space + 2.0 * EDGE_MARGIN;
         self.fit_height(&ctx, around + rise + view_height.shown, around + view_height.settled);
     }
+}
+
+/// The attempts to take focus after showing.
+struct FocusAttempts {
+    shown_at: Instant,
+    last: Instant,
+    count: u32,
+    /// Whether one was made with Alt held (see `window::take_focus`).
+    tried_with_alt: bool,
+}
+
+/// The open menus and tooltips.
+fn popups(ctx: &egui::Context) -> Vec<egui::Rect> {
+    ctx.memory(|memory| {
+        memory
+            .areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip))
+            .filter_map(|layer| memory.area_rect(layer.id))
+            .collect()
+    })
 }

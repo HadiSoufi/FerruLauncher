@@ -1,8 +1,9 @@
 //! Item icons, extracted from the Shell on a background thread and kept as textures.
 
 use crate::{config::LaunchTarget, shell};
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     sync::mpsc::{self, Receiver, Sender},
 };
@@ -18,9 +19,9 @@ enum IconState {
 }
 
 pub struct IconCache {
-    icons: HashMap<String, IconState>,
+    icons: RefCell<HashMap<LaunchTarget, IconState>>,
     requests: Sender<LaunchTarget>,
-    loaded: Receiver<(String, Option<shell::IconPixels>)>,
+    loaded: Receiver<(LaunchTarget, Option<shell::IconPixels>)>,
 }
 
 impl IconCache {
@@ -34,45 +35,45 @@ impl IconCache {
                 shell::init_com_for_this_thread();
                 while let Ok(target) = request_rx.recv() {
                     let pixels = shell::load_icon(&target, ICON_PIXELS);
-                    if loaded_tx.send((target.history_key(), pixels)).is_err() {
+                    if loaded_tx.send((target, pixels)).is_err() {
                         break;
                     }
                     on_loaded();
                 }
             })
             .expect("spawn icon thread");
-        Self { icons: HashMap::new(), requests: request_tx, loaded: loaded_rx }
+        Self { icons: RefCell::default(), requests: request_tx, loaded: loaded_rx }
     }
 
     /// Turns icons finished on the icon thread into textures.
-    pub fn receive(&mut self, ctx: &egui::Context) {
-        for (key, pixels) in self.loaded.try_iter() {
+    pub fn receive(&self, ctx: &egui::Context) {
+        for (target, pixels) in self.loaded.try_iter() {
             let state = match pixels {
                 Some(p) => {
                     let image = ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.rgba);
-                    IconState::Ready(ctx.load_texture(&key, image, TextureOptions::LINEAR))
+                    IconState::Ready(ctx.load_texture(target.history_key(), image, TextureOptions::LINEAR))
                 }
                 None => IconState::Missing,
             };
-            self.icons.insert(key, state);
+            self.icons.borrow_mut().insert(target, state);
         }
     }
 
     /// Some icon has been asked for and has not arrived yet.
     pub fn loading(&self) -> bool {
-        self.icons.values().any(|state| matches!(state, IconState::Loading))
+        self.icons.borrow().values().any(|state| matches!(state, IconState::Loading))
     }
 
     /// The item's icon if it is loaded; otherwise asks the icon thread for it.
-    pub fn get(&mut self, target: &LaunchTarget) -> Option<&TextureHandle> {
-        let key = target.history_key();
-        if !self.icons.contains_key(&key) {
-            self.icons.insert(key.clone(), IconState::Loading);
-            let _ = self.requests.send(target.clone());
+    pub fn get(&self, target: &LaunchTarget) -> Option<TextureId> {
+        if let Some(state) = self.icons.borrow().get(target) {
+            return match state {
+                IconState::Ready(texture) => Some(texture.id()),
+                IconState::Loading | IconState::Missing => None,
+            };
         }
-        match self.icons.get(&key) {
-            Some(IconState::Ready(texture)) => Some(texture),
-            _ => None,
-        }
+        self.icons.borrow_mut().insert(target.clone(), IconState::Loading);
+        let _ = self.requests.send(target.clone());
+        None
     }
 }
