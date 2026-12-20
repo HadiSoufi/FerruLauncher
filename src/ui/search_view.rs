@@ -30,7 +30,7 @@ const PANEL_PADDING: f32 = 8.0;
 /// Rows and tiles inside the panel: concentric with its corners.
 const INNER_RADIUS: u8 = (SHAPE_RADIUS - PANEL_PADDING) as u8;
 const ROW_HEIGHT: f32 = 50.0;
-const ROW_ICON: f32 = 30.0;
+const ROW_ICON: f32 = 32.0;
 const TILE_SIZE: egui::Vec2 = egui::Vec2::new(86.0, 88.0);
 const TILE_ICON: f32 = 38.0;
 const TILE_GAP: f32 = 6.0;
@@ -318,8 +318,11 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
     }
 }
 
-fn draw_icon(app: &LauncherApp, painter: &egui::Painter, target: &LaunchTarget, kind: ResultKind, rect: Rect) {
-    match app.icons.get(target) {
+/// The item's icon, `points` wide around `center`, drawn `scale` times its size.
+fn draw_icon(app: &LauncherApp, painter: &egui::Painter, target: &LaunchTarget, kind: ResultKind, center: Pos2, points: f32, scale: f32) {
+    let (square, pixel_width) = crate::icons::icon_square(center, points, painter.ctx().pixels_per_point());
+    let rect = if scale == 1.0 { square } else { Rect::from_center_size(square.center(), square.size() * scale) };
+    match app.icons.get(target, pixel_width) {
         Some(texture) => {
             painter.image(texture, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         }
@@ -470,8 +473,9 @@ pub fn result_list(app: &LauncherApp, ui: &mut Ui, list: ResultList, actions: &m
 /// One result: its icon, name, and path under the name, with what it is on the right.
 fn result_row(app: &LauncherApp, ui: &Ui, painter: &egui::Painter, rect: Rect, item: &ResultItem, pinned: bool) {
     let p = app.palette;
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(ROW_ICON, ROW_ICON));
-    draw_icon(app, painter, &item.target, item.kind, icon_rect);
+    let icon_center = pos2(rect.left() + 30.0, rect.center().y);
+    draw_icon(app, painter, &item.target, item.kind, icon_center, ROW_ICON, 1.0);
+    let icon_rect = Rect::from_center_size(icon_center, vec2(ROW_ICON, ROW_ICON));
 
     let steam_game = matches!(item.target, LaunchTarget::SteamGame { .. });
     let badge = match item.kind {
@@ -574,9 +578,8 @@ fn pinned_tiles(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 let ctx = ui.ctx();
                 let hover = motion::hover(ctx, &response);
                 let pressed = motion::switch(ctx, response.id.with("pressed"), response.is_pointer_button_down_on(), motion::QUICK);
-                let icon_size = TILE_ICON * (1.0 - 0.08 * pressed);
-                let icon_rect = Rect::from_center_size(pos2(rect.center().x, rect.top() + 32.0 - 2.0 * hover), vec2(icon_size, icon_size));
-                draw_icon(app, ui.painter(), &pin.target, ResultKind::App, icon_rect);
+                let icon_center = pos2(rect.center().x, rect.top() + 32.0 - 2.0 * hover);
+                draw_icon(app, ui.painter(), &pin.target, ResultKind::App, icon_center, TILE_ICON, 1.0 - 0.08 * pressed);
                 let name = elided(ui, &pin.name, theme::text(12.0), p.text, TILE_SIZE.x - 10.0);
                 ui.painter().galley(pos2(rect.center().x - name.size().x / 2.0, rect.bottom() - 26.0), name, p.text);
 

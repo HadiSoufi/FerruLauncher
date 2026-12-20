@@ -29,6 +29,8 @@ const CARD_RADIUS: u8 = (SHAPE_RADIUS - PAGE_PADDING) as u8;
 const ROW_PADDING: egui::Vec2 = egui::Vec2::new(16.0, 11.0);
 /// Between a row's text and its control.
 const ROW_GAP: f32 = 16.0;
+/// Width of a pin's icon in the Pinned page's rows, in points.
+const PIN_ROW_ICON: f32 = 22.0;
 /// A row is at least this tall inside its padding, so rows with and without a
 /// description line up.
 const ROW_MIN_CONTENT_HEIGHT: f32 = 30.0;
@@ -516,7 +518,8 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 let mut row_ui = rows.ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
                 let mut cell = Rows { ui: &mut row_ui, p, id: rows.id, count: 0 };
                 let location = search::location(&pin.target, &app.apps);
-                let laid_out = cell.item(app.icons.get(&pin.target), &pin.name, &location, |ui| {
+                let icon_width = crate::icons::pixel_width(PIN_ROW_ICON, ctx.pixels_per_point());
+                let laid_out = cell.item(app.icons.get(&pin.target, icon_width), &pin.name, &location, |ui| {
                     if icon_button(ui, p, glyph::UNPIN, "Unpin").clicked() {
                         unpin = Some(pin.target.clone());
                     }
@@ -749,7 +752,7 @@ impl Rows<'_> {
         warning: Option<&str>,
         control: impl FnOnce(&mut Ui),
     ) -> LaidOutRow {
-        const ICON_SIZE: f32 = 22.0;
+        const ICON_SIZE: f32 = PIN_ROW_ICON;
         self.divider();
         let p = self.p;
         let ui = &mut *self.ui;
@@ -781,7 +784,8 @@ impl Rows<'_> {
         let inner = rect.shrink2(ROW_PADDING);
 
         if let Some(icon) = icon {
-            let icon_rect = Rect::from_center_size(pos2(inner.left() + ICON_SIZE / 2.0, inner.center().y), vec2(ICON_SIZE, ICON_SIZE));
+            let center = pos2(inner.left() + ICON_SIZE / 2.0, inner.center().y);
+            let (icon_rect, _) = crate::icons::icon_square(center, ICON_SIZE, ui.ctx().pixels_per_point());
             if let Some(texture) = icon {
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                 ui.painter().image(texture, icon_rect, uv, Color32::WHITE);
