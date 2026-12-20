@@ -2,6 +2,7 @@
 //! item icons, launching, and the start-with-Windows registry entry.
 
 use crate::config::LaunchTarget;
+use std::path::Path;
 use windows::{
     Win32::{
         Foundation::{PROPERTYKEY, SIZE},
@@ -17,7 +18,7 @@ use windows::{
         },
         UI::{
             Shell::{
-                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
+                BHID_EnumItems, ExtractIconExW, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
                 PropertiesSystem::PSGetPropertyKeyFromName,
                 IShellItemImageFactory, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SHCreateItemFromParsingName,
                 SHELLEXECUTEINFOW, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY,
@@ -130,17 +131,32 @@ pub struct IconPixels {
 /// The pixel sizes Windows icons hold images at, largest first.
 const ICON_IMAGE_SIZES: [i32; 5] = [256, 48, 32, 24, 16];
 
-/// The item's largest icon image at its own size, or a Steam game's picture. Other items
-/// ask for the icon alone, as thumbnails can be slow.
+/// The item's largest icon image at its own size. A Steam game's is its executable's
+/// icon, or when it has none, the small picture Steam keeps for it. Items ask for the
+/// icon alone, as thumbnails can be slow.
 pub fn load_largest_icon(target: &LaunchTarget) -> Option<IconPixels> {
     if let LaunchTarget::SteamGame { app_id } = target {
+        let executable = crate::steam::game_executable(*app_id).filter(|exe| has_own_icon(exe));
+        if let Some(image) = executable.and_then(|exe| largest_icon_image(&exe.to_string_lossy())) {
+            return Some(image);
+        }
         let picture = crate::steam::icon_file(*app_id)?.to_string_lossy().to_string();
         return shell_image(&picture, ICON_IMAGE_SIZES[0], SIIGBF_THUMBNAILONLY);
     }
-    let path = target.shell_path();
+    largest_icon_image(&target.shell_path())
+}
+
+/// Whether the file holds icons of its own; the Shell gives an executable without any
+/// the generic program icon.
+fn has_own_icon(path: &Path) -> bool {
+    let path = HSTRING::from(path.as_os_str());
+    unsafe { ExtractIconExW(&path, -1, None, None, 0) > 0 }
+}
+
+fn largest_icon_image(path: &str) -> Option<IconPixels> {
     let mut smaller = None;
     for size in ICON_IMAGE_SIZES {
-        match shell_image(&path, size, SIIGBF_ICONONLY) {
+        match shell_image(path, size, SIIGBF_ICONONLY) {
             Some(image) if !is_framed_smaller_image(&image) => return Some(image),
             Some(image) => smaller = Some(image),
             None => {}
@@ -290,3 +306,4 @@ mod tests {
         assert!(!is_framed_smaller_image(&image(|x, y| if (16..240).contains(&x) && (16..240).contains(&y) { 255 } else { 0 })));
     }
 }
+

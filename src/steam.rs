@@ -89,6 +89,51 @@ fn read_manifest(path: &Path) -> Option<InstalledApp> {
     Some(InstalledApp { name, target: LaunchTarget::SteamGame { app_id }, location: location.map(|l| l.display().to_string()) })
 }
 
+/// The game's own program in its install folder: the shallowest executable, up to three
+/// folders down, named like the install folder or the game; otherwise the only one at the
+/// top that is not a helper (crash reporter, installer, uninstaller). Steam's launch
+/// settings are in its binary app cache, which is not read.
+pub fn game_executable(app_id: u32) -> Option<PathBuf> {
+    const HELPER_NAME_PARTS: &[&str] = &["crash", "unins", "setup", "redist", "prereq", "anticheat", "battleye", "vc_"];
+    let steam = steam_folder()?;
+    let manifest = library_folders(&steam)
+        .into_iter()
+        .map(|library| library.join("steamapps").join(format!("appmanifest_{app_id}.acf")))
+        .find(|path| path.is_file())?;
+    let root = parse(&fs::read_to_string(&manifest).ok()?);
+    let state = root.get("AppState")?;
+    let install_folder = state.text("installdir")?;
+    let folder = manifest.parent()?.join("common").join(install_folder);
+    let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let names = [letters(install_folder), letters(state.text("name").unwrap_or_default())];
+    const FOLDERS_DOWN: usize = 3;
+    let stem = |path: &PathBuf| path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut level = vec![folder];
+    let mut top_executables = None;
+    for _ in 0..=FOLDERS_DOWN {
+        let (mut executables, mut folders) = (Vec::new(), Vec::new());
+        for entry in level.iter().filter_map(|f| fs::read_dir(f).ok()).flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                executables.push(path);
+            }
+        }
+        if let Some(named) = executables.iter().find(|exe| names.contains(&letters(&stem(exe)))) {
+            return Some(named.clone());
+        }
+        top_executables.get_or_insert(executables);
+        level = folders;
+    }
+    let mut programs =
+        top_executables?.into_iter().filter(|exe| !HELPER_NAME_PARTS.iter().any(|part| stem(exe).contains(part)));
+    match (programs.next(), programs.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 /// The game's small icon, which Steam caches as `appcache\librarycache\<app id>\<sha1>.jpg`
 /// (the folder's other images have plain names: header.jpg, logo.png, ...).
 pub fn icon_file(app_id: u32) -> Option<PathBuf> {
@@ -191,3 +236,4 @@ fn parse_section(tokens: &mut impl Iterator<Item = Token>) -> Vec<(String, Vdf)>
     }
     entries
 }
+
