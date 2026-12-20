@@ -21,7 +21,7 @@ use windows::{
                 PropertiesSystem::PSGetPropertyKeyFromName,
                 IShellItemImageFactory, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SHCreateItemFromParsingName,
                 SHELLEXECUTEINFOW, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY,
-                SIGDN_PARENTRELATIVEPARSING, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
+                SIGDN_PARENTRELATIVEPARSING, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
                 ShellExecuteExW,
             },
             WindowsAndMessaging::SW_SHOWNORMAL,
@@ -127,12 +127,29 @@ pub struct IconPixels {
 }
 
 /// The item's icon at about `size` pixels. Call from a thread that has COM initialised.
-pub fn load_icon(target: &LaunchTarget, size: i32) -> Option<IconPixels> {
-    // A Steam game's icon is a picture's thumbnail; other items ask for the icon alone, as thumbnails can be slow.
-    let (path, kind) = match target {
-        LaunchTarget::SteamGame { app_id } => (crate::steam::icon_file(*app_id)?.to_string_lossy().to_string(), SIIGBF_THUMBNAILONLY),
-        _ => (target.shell_path(), SIIGBF_ICONONLY),
-    };
+/// The pixel sizes Windows icons hold images at, largest first.
+const ICON_IMAGE_SIZES: [i32; 5] = [256, 48, 32, 24, 16];
+
+/// The item's largest icon image at its own size, or a Steam game's picture. Other items
+/// ask for the icon alone, as thumbnails can be slow.
+pub fn load_largest_icon(target: &LaunchTarget) -> Option<IconPixels> {
+    if let LaunchTarget::SteamGame { app_id } = target {
+        let picture = crate::steam::icon_file(*app_id)?.to_string_lossy().to_string();
+        return shell_image(&picture, ICON_IMAGE_SIZES[0], SIIGBF_THUMBNAILONLY);
+    }
+    let path = target.shell_path();
+    let mut smaller = None;
+    for size in ICON_IMAGE_SIZES {
+        match shell_image(&path, size, SIIGBF_ICONONLY) {
+            Some(image) if !is_framed_smaller_image(&image) => return Some(image),
+            Some(image) => smaller = Some(image),
+            None => {}
+        }
+    }
+    smaller
+}
+
+fn shell_image(path: &str, size: i32, kind: SIIGBF) -> Option<IconPixels> {
     unsafe {
         let path = HSTRING::from(path);
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None).ok()?;
@@ -141,6 +158,24 @@ pub fn load_icon(target: &LaunchTarget, size: i32) -> Option<IconPixels> {
         let _ = DeleteObject(HGDIOBJ(bitmap.0));
         pixels
     }
+}
+
+/// Asked for an icon larger than its largest image, the Shell centres that image in a
+/// square with a faint frame along every edge (alpha at most 38 seen). An image of the
+/// requested size reaches the edge, if at all, along part of it or at full strength.
+fn is_framed_smaller_image(image: &IconPixels) -> bool {
+    const FRAME_ALPHA_AT_MOST: u8 = 64;
+    let (width, height) = (image.width, image.height);
+    if width < 3 || height < 3 {
+        return false;
+    }
+    let alpha = |x: usize, y: usize| image.rgba[(y * width + x) * 4 + 3];
+    let edge: Vec<u8> = (0..width)
+        .flat_map(|x| [alpha(x, 0), alpha(x, height - 1)])
+        .chain((0..height).flat_map(|y| [alpha(0, y), alpha(width - 1, y)]))
+        .collect();
+    let covered = edge.iter().filter(|&&a| a > 0).count();
+    covered * 10 >= edge.len() * 9 && edge.iter().all(|&a| a <= FRAME_ALPHA_AT_MOST)
 }
 
 unsafe fn bitmap_to_rgba(bitmap: HBITMAP) -> Option<IconPixels> {
@@ -225,3 +260,33 @@ pub fn set_start_with_windows(enabled: bool) {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(pixel: impl Fn(usize, usize) -> u8) -> IconPixels {
+        let rgba = (0..256).flat_map(|y| (0..256).map(move |x| (x, y))).flat_map(|(x, y)| [255, 255, 255, pixel(x, y)]).collect();
+        IconPixels { width: 256, height: 256, rgba }
+    }
+
+    fn on_edge(x: usize, y: usize) -> bool {
+        x == 0 || y == 0 || x == 255 || y == 255
+    }
+
+    #[test]
+    fn a_small_image_in_a_faint_frame_is_framed() {
+        let framed = image(|x, y| if on_edge(x, y) { 30 } else if (104..152).contains(&x) && (104..152).contains(&y) { 255 } else { 0 });
+        assert!(is_framed_smaller_image(&framed));
+    }
+
+    #[test]
+    fn a_tile_filling_the_square_is_not_framed() {
+        assert!(!is_framed_smaller_image(&image(|_, _| 255)));
+    }
+
+    #[test]
+    fn an_icon_clear_at_its_edges_is_not_framed() {
+        assert!(!is_framed_smaller_image(&image(|x, y| if (16..240).contains(&x) && (16..240).contains(&y) { 255 } else { 0 })));
+    }
+}
