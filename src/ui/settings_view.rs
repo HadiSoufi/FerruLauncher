@@ -30,7 +30,7 @@ const ROW_PADDING: egui::Vec2 = egui::Vec2::new(16.0, 11.0);
 /// Between a row's text and its control.
 const ROW_GAP: f32 = 16.0;
 /// How much further in a sub-setting's name starts than the setting it belongs to.
-const SUB_SETTING_INDENT: f32 = 20.0;
+const SUB_SETTING_INDENT: f32 = 18.0;
 /// Width of a pin's icon in the Pinned page's rows, in points.
 const PIN_ROW_ICON: f32 = 22.0;
 /// A row is at least this tall inside its padding, so rows with and without a
@@ -518,7 +518,7 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
                 let backdrop = painter.add(egui::Shape::Noop);
                 let mut row_ui = rows.ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
-                let mut cell = Rows { ui: &mut row_ui, p, id: rows.id, count: 0, indent: 0.0 };
+                let mut cell = Rows { ui: &mut row_ui, p, id: rows.id, count: 0, sub_settings: false };
                 let location = search::location(&pin.target, &app.apps);
                 let icon_width = crate::icons::pixel_width(PIN_ROW_ICON, ctx.pixels_per_point());
                 let laid_out = cell.item(app.icons.get(&pin.target, icon_width), &pin.name, &location, |ui| {
@@ -661,7 +661,7 @@ fn card(ui: &mut Ui, p: theme::Palette, rows: impl FnOnce(&mut Rows)) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            rows(&mut Rows { ui, p, id, count: 0, indent: 0.0 });
+            rows(&mut Rows { ui, p, id, count: 0, sub_settings: false });
         });
 }
 
@@ -707,8 +707,8 @@ struct Rows<'a> {
     id: Id,
     /// Rows so far, the divider before this one counted.
     count: usize,
-    /// How far in the rows' names and dividers start.
-    indent: f32,
+    /// Whether these rows belong to the setting above them.
+    sub_settings: bool,
 }
 
 impl Rows<'_> {
@@ -719,20 +719,27 @@ impl Rows<'_> {
 
     /// Rows that apply only while `shown`. They fold away when it turns false.
     fn shown_when(&mut self, shown: bool, rows: impl FnOnce(&mut Rows)) {
-        self.folding(shown, self.indent, rows);
+        self.folding(shown, self.sub_settings, rows);
     }
 
-    /// Settings that belong to the one above them, indented under it, and folded away
-    /// while they do not apply.
+    /// Settings that belong to the one above them: indented beside a bar under its name,
+    /// with no dividers, and folded away while they do not apply.
     fn sub_settings(&mut self, shown: bool, rows: impl FnOnce(&mut Rows)) {
-        self.folding(shown, self.indent + SUB_SETTING_INDENT, rows);
+        const BAR_WIDTH: f32 = 2.0;
+        self.folding(shown, true, |nested| {
+            rows(nested);
+            let group = nested.ui.min_rect();
+            let left = group.left() + ROW_PADDING.x;
+            let bar = Rect::from_x_y_ranges(left..=left + BAR_WIDTH, group.top()..=group.bottom() - ROW_PADDING.y);
+            nested.ui.painter().rect_filled(bar, CornerRadius::same(1), nested.p.hairline);
+        });
     }
 
-    fn folding(&mut self, shown: bool, indent: f32, rows: impl FnOnce(&mut Rows)) {
+    fn folding(&mut self, shown: bool, sub_settings: bool, rows: impl FnOnce(&mut Rows)) {
         let (p, id, count) = (self.p, self.id, self.count);
         let added = fold(self.ui, id.with(("fold", count)), shown, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut nested = Rows { ui, p, id, count, indent };
+            let mut nested = Rows { ui, p, id, count, sub_settings };
             rows(&mut nested);
             nested.count
         });
@@ -768,6 +775,8 @@ impl Rows<'_> {
         const ICON_SIZE: f32 = PIN_ROW_ICON;
         self.divider();
         let p = self.p;
+        let (indent, title_size, padding_above) =
+            if self.sub_settings { (SUB_SETTING_INDENT, 13.0, 0.0) } else { (0.0, 14.0, ROW_PADDING.y) };
         let ui = &mut *self.ui;
         let width = ui.available_width();
         // The control is laid out after the text, so the text wraps to the width the
@@ -775,8 +784,8 @@ impl Rows<'_> {
         let control_width_id = self.id.with(("row control width", self.count));
         let control_width: f32 = ui.data(|d| d.get_temp(control_width_id)).unwrap_or(120.0);
         let icon_width = if icon.is_some() { ICON_SIZE + 12.0 } else { 0.0 };
-        let text_width = (width - 2.0 * ROW_PADDING.x - self.indent - icon_width - control_width - ROW_GAP).max(60.0);
-        let title_text = ui.painter().layout(title.to_owned(), theme::text(14.0), p.text, text_width);
+        let text_width = (width - 2.0 * ROW_PADDING.x - indent - icon_width - control_width - ROW_GAP).max(60.0);
+        let title_text = ui.painter().layout(title.to_owned(), theme::text(title_size), p.text, text_width);
         let location_text = location.map(|path| {
                 let mut job = egui::text::LayoutJob::simple(
                     search_view::fit_path(ui, path, theme::text(12.0), text_width),
@@ -793,9 +802,8 @@ impl Rows<'_> {
             + location_text.as_ref().map_or(0.0, |d| 1.0 + d.size().y)
             + warning_text.as_ref().map_or(0.0, |w| 3.0 + w.size().y);
         let content_height = text_height.max(ROW_MIN_CONTENT_HEIGHT);
-        let (rect, _) = ui.allocate_exact_size(vec2(width, content_height + 2.0 * ROW_PADDING.y), Sense::hover());
-        let mut inner = rect.shrink2(ROW_PADDING);
-        inner.min.x += self.indent;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, padding_above + content_height + ROW_PADDING.y), Sense::hover());
+        let inner = Rect::from_min_max(rect.min + vec2(ROW_PADDING.x + indent, padding_above), rect.max - ROW_PADDING);
 
         if let Some(icon) = icon {
             let center = pos2(inner.left() + ICON_SIZE / 2.0, inner.center().y);
@@ -861,10 +869,9 @@ impl Rows<'_> {
     }
 
     fn divider(&mut self) {
-        if self.count > 0 {
+        if self.count > 0 && !self.sub_settings {
             let (rect, _) = self.ui.allocate_exact_size(vec2(self.ui.available_width(), 1.0), Sense::hover());
-            let left = if self.indent > 0.0 { rect.left() + ROW_PADDING.x + self.indent } else { rect.left() };
-            self.ui.painter().hline(left..=rect.right(), rect.center().y, Stroke::new(1.0, self.p.hairline));
+            self.ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, self.p.hairline));
         }
         self.count += 1;
     }
