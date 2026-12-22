@@ -29,6 +29,8 @@ const CARD_RADIUS: u8 = (SHAPE_RADIUS - PAGE_PADDING) as u8;
 const ROW_PADDING: egui::Vec2 = egui::Vec2::new(16.0, 11.0);
 /// Between a row's text and its control.
 const ROW_GAP: f32 = 16.0;
+/// How much further in a sub-setting's name starts than the setting it belongs to.
+const SUB_SETTING_INDENT: f32 = 20.0;
 /// Width of a pin's icon in the Pinned page's rows, in points.
 const PIN_ROW_ICON: f32 = 22.0;
 /// A row is at least this tall inside its padding, so rows with and without a
@@ -232,7 +234,7 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
             });
         });
-        rows.shown_when(shortcut == Shortcut::Tap(Modifier::Win), |rows| {
+        rows.sub_settings(shortcut == Shortcut::Tap(Modifier::Win), |rows| {
             rows.row("Suppress Start menu", |ui| {
                 toggle(ui, p, &mut config.hotkeys.keep_start_closed);
             });
@@ -260,7 +262,7 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
         rows.row("Use Windows' Colors", |ui| {
             toggle(ui, p, &mut appearance.match_windows);
         });
-        rows.shown_when(!appearance.match_windows, |rows| {
+        rows.sub_settings(!appearance.match_windows, |rows| {
             rows.row("Accent colour", |ui| {
                 ui.color_edit_button_srgb(&mut appearance.accent);
             });
@@ -273,7 +275,7 @@ fn appearance_page(app: &mut LauncherApp, ui: &mut Ui) {
         rows.row("Background", |ui| {
             segmented(ui, p, &mut appearance.backdrop, &[(Backdrop::Glass, "Acrylic"), (Backdrop::Solid, "Solid")], None);
         });
-        rows.shown_when(appearance.backdrop == Backdrop::Glass, |rows| {
+        rows.sub_settings(appearance.backdrop == Backdrop::Glass, |rows| {
             rows.row("Opacity", |ui| {
                 slider(ui, p, &mut appearance.tint_opacity, 0.0..=1.0, 0.01, |value| format!("{:.0}%", value * 100.0));
             });
@@ -312,7 +314,7 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
             rows.row_with_warning("Everything Search", warning, |ui| {
                 toggle(ui, p, &mut search.everything_enabled);
             });
-            rows.shown_when(search.everything_enabled, |rows| {
+            rows.sub_settings(search.everything_enabled, |rows| {
                 rows.row("Everything instance", |ui| {
                     ui.add(egui::TextEdit::singleline(&mut search.everything_instance).hint_text("Default").desired_width(150.0));
                 });
@@ -516,7 +518,7 @@ fn pinned_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 }
                 let backdrop = painter.add(egui::Shape::Noop);
                 let mut row_ui = rows.ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
-                let mut cell = Rows { ui: &mut row_ui, p, id: rows.id, count: 0 };
+                let mut cell = Rows { ui: &mut row_ui, p, id: rows.id, count: 0, indent: 0.0 };
                 let location = search::location(&pin.target, &app.apps);
                 let icon_width = crate::icons::pixel_width(PIN_ROW_ICON, ctx.pixels_per_point());
                 let laid_out = cell.item(app.icons.get(&pin.target, icon_width), &pin.name, &location, |ui| {
@@ -659,7 +661,7 @@ fn card(ui: &mut Ui, p: theme::Palette, rows: impl FnOnce(&mut Rows)) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
-            rows(&mut Rows { ui, p, id, count: 0 });
+            rows(&mut Rows { ui, p, id, count: 0, indent: 0.0 });
         });
 }
 
@@ -705,6 +707,8 @@ struct Rows<'a> {
     id: Id,
     /// Rows so far, the divider before this one counted.
     count: usize,
+    /// How far in the rows' names and dividers start.
+    indent: f32,
 }
 
 impl Rows<'_> {
@@ -713,13 +717,22 @@ impl Rows<'_> {
         self.shown_when(true, rows);
     }
 
-    /// Rows that apply only while `shown`, such as settings that depend on the one above
-    /// them being on. They fold away when it turns false.
+    /// Rows that apply only while `shown`. They fold away when it turns false.
     fn shown_when(&mut self, shown: bool, rows: impl FnOnce(&mut Rows)) {
+        self.folding(shown, self.indent, rows);
+    }
+
+    /// Settings that belong to the one above them, indented under it, and folded away
+    /// while they do not apply.
+    fn sub_settings(&mut self, shown: bool, rows: impl FnOnce(&mut Rows)) {
+        self.folding(shown, self.indent + SUB_SETTING_INDENT, rows);
+    }
+
+    fn folding(&mut self, shown: bool, indent: f32, rows: impl FnOnce(&mut Rows)) {
         let (p, id, count) = (self.p, self.id, self.count);
         let added = fold(self.ui, id.with(("fold", count)), shown, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut nested = Rows { ui, p, id, count };
+            let mut nested = Rows { ui, p, id, count, indent };
             rows(&mut nested);
             nested.count
         });
@@ -762,7 +775,7 @@ impl Rows<'_> {
         let control_width_id = self.id.with(("row control width", self.count));
         let control_width: f32 = ui.data(|d| d.get_temp(control_width_id)).unwrap_or(120.0);
         let icon_width = if icon.is_some() { ICON_SIZE + 12.0 } else { 0.0 };
-        let text_width = (width - 2.0 * ROW_PADDING.x - icon_width - control_width - ROW_GAP).max(60.0);
+        let text_width = (width - 2.0 * ROW_PADDING.x - self.indent - icon_width - control_width - ROW_GAP).max(60.0);
         let title_text = ui.painter().layout(title.to_owned(), theme::text(14.0), p.text, text_width);
         let location_text = location.map(|path| {
                 let mut job = egui::text::LayoutJob::simple(
@@ -781,7 +794,8 @@ impl Rows<'_> {
             + warning_text.as_ref().map_or(0.0, |w| 3.0 + w.size().y);
         let content_height = text_height.max(ROW_MIN_CONTENT_HEIGHT);
         let (rect, _) = ui.allocate_exact_size(vec2(width, content_height + 2.0 * ROW_PADDING.y), Sense::hover());
-        let inner = rect.shrink2(ROW_PADDING);
+        let mut inner = rect.shrink2(ROW_PADDING);
+        inner.min.x += self.indent;
 
         if let Some(icon) = icon {
             let center = pos2(inner.left() + ICON_SIZE / 2.0, inner.center().y);
@@ -849,7 +863,8 @@ impl Rows<'_> {
     fn divider(&mut self) {
         if self.count > 0 {
             let (rect, _) = self.ui.allocate_exact_size(vec2(self.ui.available_width(), 1.0), Sense::hover());
-            self.ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, self.p.hairline));
+            let left = if self.indent > 0.0 { rect.left() + ROW_PADDING.x + self.indent } else { rect.left() };
+            self.ui.painter().hline(left..=rect.right(), rect.center().y, Stroke::new(1.0, self.p.hairline));
         }
         self.count += 1;
     }
