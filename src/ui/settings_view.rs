@@ -233,7 +233,7 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             });
         });
         rows.shown_when(shortcut == Shortcut::Tap(Modifier::Win), |rows| {
-            rows.row("Keep Start menu closed", |ui| {
+            rows.row("Suppress Start menu", |ui| {
                 toggle(ui, p, &mut config.hotkeys.keep_start_closed);
             });
         });
