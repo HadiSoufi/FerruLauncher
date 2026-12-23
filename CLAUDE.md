@@ -147,7 +147,8 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   showed the previous picture at opening). Working a frame out took the processor under
   1 ms with Vulkan; the rest is waiting for the card. Vulkan needs two frames queued
   (`desired_maximum_frame_latency`): with one, the arrow key took 337 ms. Mailbox opened
-  sooner than Immediate (214 ms). Not measured with an idle card.
+  sooner than Immediate (214 ms). With the card idle (two rounds): processor 37 and 47 ms,
+  Vulkan 47 and 45.
 - Changing WS_EX_LAYERED on a window that is showing drops it behind the other windows, so
   `window::set_layered` puts it back on top.
 - Clicks go through a layered window's clear pixels to whatever is behind, so every shape
