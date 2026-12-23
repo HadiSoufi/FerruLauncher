@@ -104,6 +104,8 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   `ui/chat_view.rs`, a chat that starts from its question and answer and sends the whole
   conversation with each reply; it is kept when the launcher hides and resumed when the
   same answer is clicked again.
+- `docs/`: the README's screenshots, taken with `drive.py` over a made-up wallpaper with
+  sample files. The repository is public, so none may show anyone's own files or games.
 - `src/api_key.rs`: an API key per provider, in Windows Credential Manager as
   "Launcher/<provider> API key", entered on the settings page. Without one, Anthropic uses
   the SDK's own search (ANTHROPIC_API_KEY, then an `ant auth login` profile) and the
