@@ -4,7 +4,7 @@ use crate::{
     config::{Appearance, Backdrop},
     window::{BrightnessBehind, brightness},
 };
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId};
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::Arc;
 
 /// Segoe Fluent Icons / Segoe MDL2 Assets code points.

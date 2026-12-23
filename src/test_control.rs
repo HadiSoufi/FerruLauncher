@@ -7,9 +7,9 @@
 
 use crate::{
     shortcut::{RecordingOutcome, Shortcut},
-    signal, step_times,
+    step_times,
 };
-use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, pos2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
@@ -70,13 +70,12 @@ fn serve(stream: TcpStream, commands: &Sender<Command>, replies: &Receiver<Strin
             _ if line.trim() == "step-times" => format!("ok {}", step_times::report()),
             Ok(command) => {
                 step_times::start();
-                let shows = matches!(command, Command::Show);
                 // Drop replies left over from a timed-out command.
                 while replies.try_recv().is_ok() {}
                 if commands.send(command).is_err() {
                     return;
                 }
-                if shows { signal::wake_ui_to_show() } else { wake() }
+                wake();
                 replies.recv_timeout(SETTLE_TIMEOUT).unwrap_or_else(|_| "error: did not settle in time".into())
             }
             Err(message) => format!("error: {message}"),

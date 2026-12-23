@@ -5,11 +5,14 @@ mod api_key;
 mod config;
 mod dismiss;
 mod event_log;
+mod event_loop;
 mod everything;
 mod file_search;
 mod glass;
 mod hotkey;
 mod icons;
+mod layered;
+mod painter;
 mod ranking;
 mod shell;
 mod shortcut;
@@ -21,7 +24,6 @@ mod ui;
 mod window;
 mod windows_search;
 
-use eframe::egui;
 use windows::{
     Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
@@ -41,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow
 ///       test mode, driven through `test_control` (see tools/drive.py): a separate
 ///       instance with its own data, no hotkeys, shown at screen pixel X,Y; it never
 ///       takes focus, never hides by itself, and ignores the real mouse and keyboard
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     let show_on_start = args.iter().any(|a| a == "--show");
@@ -97,21 +99,6 @@ fn main() -> eframe::Result {
         hotkey::spawn(&config.hotkeys);
     }
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("FerruLauncher")
-            .with_inner_size([ui::window_width(config.appearance.width), 120.0])
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_visible(false),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "FerruLauncher",
-        options,
-        Box::new(move |cc| Ok(Box::new(ui::LauncherApp::new(cc, config, show_on_start, first_query, test_mode)))),
-    )
+    let width = ui::window_width(config.appearance.width);
+    event_loop::run(width, move |ctx, hwnd| ui::LauncherApp::new(ctx, hwnd, config, show_on_start, first_query, test_mode))
 }

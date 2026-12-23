@@ -5,7 +5,7 @@
 //! is taken as it is; after that, a new target is reached by easing out from wherever the
 //! value was. With Windows' "Animation effects" off, every value jumps.
 
-use eframe::egui::{self, Id};
+use egui::Id;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Highlights, hovers and switches.

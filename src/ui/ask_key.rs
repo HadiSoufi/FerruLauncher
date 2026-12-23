@@ -1,7 +1,7 @@
 //! The key that asks AI about the typed query, inside the launcher: its name in the
 //! settings file ("Tab", "Ctrl+Space") and the key and modifiers it stands for.
 
-use eframe::egui::{Key, Modifiers};
+use egui::{Key, Modifiers};
 
 pub const DEFAULT: &str = "Tab";
 

@@ -1,13 +1,19 @@
 # FerruLauncher
 
 A Windows app launcher: tap the Windows key, type, and get installed apps plus
-Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
-`windows` crate for Win32.
+Everything (voidtools) file results. Rust, egui 0.38 on winit, painted without the
+graphics card, `windows` crate for Win32.
 
 ## Layout
 
 - `src/main.rs`: arguments, single instance (mutex `Local\FerruLauncher.SingleInstance`,
-  toggle event `Local\FerruLauncher.Toggle`), window creation.
+  toggle event `Local\FerruLauncher.Toggle`).
+- `src/event_loop.rs`: creates the window and runs it: input from winit to egui, then a
+  frame, at most one for each time Windows composes the desktop (`DwmFlush`). While the
+  launcher is hidden only `LauncherApp::logic` runs. The window appears once its first
+  frame is painted. `src/painter.rs`: paints egui's triangles in memory by the rules of
+  its OpenGL painter. `src/layered.rs`: hands Windows the picture and the window's size
+  together (UpdateLayeredWindow).
 - `src/hotkey.rs`: the launch shortcut (`hotkeys.launch_with` in the config). A modifier
   tapped on its own (Win by default) is caught by a low-level keyboard hook, a
   combination is registered with RegisterHotKey, and settings shows when Windows refuses
@@ -46,7 +52,7 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   for the main box and one for the Pinned page's) and the results it ranks: matching pins
   first, then apps, Steam games and files. `src/config.rs`:
   `%APPDATA%\FerruLauncher\config.toml` and `history.json`.
-- `src/window.rs`: DWM settings, window region, tool-window styles, placement, focus,
+- `src/window.rs`: DWM settings, tool-window styles, placement, focus,
   reading the screen behind the window. `src/ui/`: the egui views; `ui/theme.rs` picks
   the tint opacity.
 - `src/glass.rs`: the blurred glass, drawn by a second window ("FerruLauncherGlass") kept just
@@ -86,8 +92,8 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
 - `src/ui/motion.rs`: values that ease to a new target instead of jumping (heights,
   highlights, hovers, switches, the view rising into place as it appears), kept in egui's
   memory under ids. They jump when Windows' "Animation effects" setting is off (read at
-  each showing). While anything moves, the window is clipped only to its rectangle and
-  does not get shorter (it grows at once and shrinks once nothing moves).
+  each showing). While anything moves, the window does not get shorter (it grows at once
+  and shrinks once nothing moves).
 - `src/answers.rs`: answers from the provider chosen on the Answers page (`Source`:
   provider, model, custom server address): Anthropic through its Rust SDK (default model
   Claude Haiku 5.5), and OpenAI, Gemini, OpenRouter and custom servers through one
@@ -120,9 +126,16 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
 
 ## Facts
 
-- eframe runs a hidden window's frames only every 100 ms, so a tap waited that long before
-  the launcher showed (median of 234 taps: 101 ms). `window::wake_unseen` first makes the
-  window visible while it is still clipped to nothing, and eframe runs it at once.
+- The launcher draws without the graphics card because its OpenGL frames (eframe's glow
+  backend, before) waited behind any program that keeps the card busy: with the card at
+  100%, frames came 70 to 190 ms apart although each took 0.2 ms to work out. A higher
+  graphics priority for the process changed nothing. Windows still composes the desktop
+  250 times a second then, and shows a picture handed over from memory 6.6 ms later
+  (median). With the card full, the search box was on screen 148 ms after a show command
+  and is now after 43 ms; the highlight moved 340 ms after an arrow key and now 60 ms. eframe also ran a hidden window only every 100 ms, which delayed opening.
+- Clicks go through a layered window's clear pixels to whatever is behind, so every shape
+  has at least an alpha of 1 (`LauncherApp::glass_shape`). The glass window
+  lets all clicks through (WS_EX_TRANSPARENT, which needs WS_EX_LAYERED).
 - Everything answers one query at a time, whichever connection it comes from, and finishes
   a query even after its connection is shut down: a name query sent during a path query
   waited 1.3 s for it. With millions of files indexed, a name query takes 25 to 100 ms and
@@ -131,9 +144,8 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   match. It answers a repeated query from memory in 1 ms, so time each query once.
 - The Shell takes about 40 ms to make an app's 256 px icon the first time in a process, and
   4 ms after that; scaling it here takes 0.5 ms.
-- Memory settles near 150 MB: the graphics driver takes 20 MB at the first showing, and it
-  grows by about 40 MB more over the first hundred icons. It does not grow with
-  repeated searches or showings.
+- Memory settles near 100 MB (working set), 40 MB of it over the first hundred icons. It
+  does not grow with repeated searches or showings.
 - `vendor/everything-sdk3/Everything3_x64.dll` was copied from the
   EverythingCmdPal3 extension package. It should be replaced by the DLL from the
   official SDK at voidtools.com. `build.rs` copies it next to the exe. The SDK is under
@@ -144,9 +156,8 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
 - winit re-applies its window styles when the window is shown. `window.rs`'s frameless
   filter (a subclass ahead of winit) filters `WM_STYLECHANGING` so the caption buttons and
   the Alt+Tab entry stay off.
-- The window region switches off DWM's frame drawing for the window
-  (DWMWA_NCRENDERING_ENABLED reads false), so any frame Windows paints for it is the
-  classic one, drawn by DefWindowProc. The frameless filter keeps every frame message from DefWindowProc's
+- Any frame Windows paints for the window is the classic one, drawn by DefWindowProc. The
+  frameless filter keeps every frame message from DefWindowProc's
   painting: frame paints and the undocumented caption and frame draw requests
   (0xAE, 0xAF) are dropped, WM_NCACTIVATE passes on with lparam -1 (no repaint), and the
   hit test always answers the content area.
@@ -157,18 +168,16 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   filter passes a system key without Alt on as a plain key and gives focus, logging it.
   Test mode never has focus, so it cannot show this.
 - A classic gradient title bar (accent colour, 22px, with the window's name, no icon or buttons)
-  appeared inside the real window, clipped to its region: for about a frame at opening,
+  appeared inside the real window: for about a frame at opening,
   for as long as Windows refused it focus, and when the pointer moved over the top of the
   window while it was not in front. It was DefWindowProc's frame painting, though the
   window had no caption style and the hit test answered the content area everywhere.
   The frameless filter's dropped frame messages ended it; the real window gets only frame
   paints and activation changes in those moments, so one of those two drew it. The test
   copy never showed it, with any of those messages sent to it, so it cannot check this.
-- The window is drawn `ui::EDGE_MARGIN` points inside the window on every side, and the
-  window region is each shape grown by 3px: egui's anti-aliased edges reach past the
-  shape, and both the window edge and CreateRoundRectRgn's rough corners cut them off.
-- The glass window gets the same region as the launcher window. Without it, clicks in
-  the clear space around the shapes land on the invisible glass window and do nothing.
+  That was before the window was layered; Windows paints nothing into such a window.
+- The shapes are drawn `ui::EDGE_MARGIN` points inside the window on every side: egui's
+  anti-aliased edges reach past the shape, and the window edge would cut them off.
 - Pressing the Windows key brings an Explorer window to the front at once, before the
   release, so every show logs explorer.exe as the window in front. `dismiss` ignores
   foreground changes while a Windows key is down; otherwise the press hid the launcher and
@@ -189,17 +198,10 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   the launcher focus every time.
 - The window is shown with the pointer standing still under it, so hovering a row
   only selects it after the mouse moves.
-- egui-winit asks winit for the undecorated-window drop shadow on every window without
-  decorations, and winit then moves the client area 1px down without shortening it, so
-  the bottom row is lost. The frameless filter answers WM_NCCALCSIZE itself to stop that.
-  `drive.py inspect` prints the outer and client rectangles.
-- winit makes the window transparent with blur-behind and an empty blur area; on this
-  Windows that is plain transparency, no blur. The window region (`clip_to_shapes`)
-  makes clicks outside the shapes go to the windows behind.
 - Windhawk's "Translucent Windows" mod, when it runs for every process, puts
   an acrylic accent blur (colour `3A232323`) on new windows that have a caption and a
-  system menu, and rewrites their DWM backdrop settings. The blur ignores the window
-  region, so it showed as a grey film filling the window's rectangle.
+  system menu, and rewrites their DWM backdrop settings. It showed as a grey film filling
+  the window's rectangle.
   It also extends the DWM frame over the whole window. `window::turn_off_dwm_frame`
   turns the accent off and resets the frame after the frameless filter has removed the
   caption and system menu, which makes the mod treat the window as ineligible. A plain test
@@ -300,6 +302,10 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   key as `authorization: Bearer …`, not `x-api-key`. The real API's replies, and
   Credential Manager itself (beyond `cargo test -- --ignored credential_round_trip`), are
   not covered.
+- Test mode's input skips winit. To check `event_loop`'s handling of Windows' own messages,
+  build a copy without `raw_input.events.clear()` in `adjust_input` and post WM_KEYDOWN and
+  WM_KEYUP to its window at least 200 ms apart (sooner, the key-up overtakes the character
+  while a frame is drawn, which real input cannot do), and each click's messages together.
 - Test mode cannot show focus behaviour or hiding on focus loss (`dismiss` is not
   started; only its click-target check is reachable), and its no-activate
   style alone keeps the Windhawk mod away, so it does not cover the normal window's

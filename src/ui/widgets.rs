@@ -1,7 +1,7 @@
 //! Controls shared by the views, each easing between its states.
 
 use super::{LauncherApp, motion, search_view::SHAPE_RADIUS, theme, theme::{Palette, glyph}};
-use eframe::egui::{
+use egui::{
     self, Align, Align2, CornerRadius, Id, Key, Layout, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
 use std::ops::RangeInclusive;

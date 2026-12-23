@@ -1,8 +1,7 @@
-//! Win32 operations on the launcher's own window that eframe does not offer:
-//! turning off DWM's frame, clipping the window to its shapes, keeping it out of Alt+Tab,
+//! Win32 operations on the launcher's own window that winit does not offer:
+//! turning off DWM's frame, keeping it out of Alt+Tab,
 //! placing it, and taking keyboard focus from whichever app has it.
 
-use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
@@ -15,10 +14,10 @@ use windows::{
                 DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
             },
             Gdi::{
-                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CombineRgn, CreateCompatibleDC,
-                CreateDIBSection, CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
                 GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-                RDW_INTERNALPAINT, RGN_OR, RedrawWindow, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
+                ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         System::{
@@ -27,7 +26,6 @@ use windows::{
         },
         UI::{
             Controls::MARGINS,
-            HiDpi::GetDpiForWindow,
             Input::{
                 RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
                 KeyboardAndMouse::{
@@ -38,11 +36,11 @@ use windows::{
             WindowsAndMessaging::{
                 BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
                 GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTNOWHERE, HTTRANSPARENT, HWND_TOPMOST,
-                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+                IsWindowVisible, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP, WM_CHAR,
+                SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CHAR,
                 WM_KEYDOWN, WM_KEYUP, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_STYLECHANGING,
-                WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+                WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
                 WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
             },
         },
@@ -137,41 +135,6 @@ fn turn_off_accent_blur(hwnd: HWND) {
     }
 }
 
-/// A rounded rectangle in physical pixels, relative to the window's client area.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct RoundedRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    pub corner_radius: f32,
-}
-
-/// The window exists only inside these shapes (a window region), so clicks elsewhere go to
-/// the windows behind. Each shape is grown by `GROWTH` pixels, as a region's hard edges and
-/// CreateRoundRectRgn's rough corners would cut egui's anti-aliased edge.
-pub fn clip_to_shapes(hwnd: HWND, shapes: &[RoundedRect]) {
-    const GROWTH: f32 = 3.0;
-    unsafe {
-        let region = CreateRectRgn(0, 0, 0, 0);
-        for shape in shapes {
-            let left = (shape.x - GROWTH).floor() as i32;
-            let top = (shape.y - GROWTH).floor() as i32;
-            // The region excludes its right and bottom edges.
-            let right = (shape.x + shape.width + GROWTH).ceil() as i32 + 1;
-            let bottom = (shape.y + shape.height + GROWTH).ceil() as i32 + 1;
-            let diameter = ((shape.corner_radius + GROWTH) * 2.0).round() as i32;
-            let piece = CreateRoundRectRgn(left, top, right, bottom, diameter, diameter);
-            CombineRgn(Some(region), Some(region), Some(piece), RGN_OR);
-            let _ = DeleteObject(piece.into());
-        }
-        // On success the system owns the region.
-        if SetWindowRgn(hwnd, Some(region), true) == 0 {
-            let _ = DeleteObject(region.into());
-        }
-    }
-}
-
 /// Window styles the launcher never has: the caption (title bar and border), the system
 /// menu and the minimize/maximize boxes, which DWM would draw over the content.
 const FORBIDDEN_STYLES: u32 = WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
@@ -183,9 +146,6 @@ const REQUIRED_STYLES: u32 = WS_POPUP.0;
 const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
 /// Undocumented: asks DefWindowProc to draw the frame.
 const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
-
-/// Sent to the launcher window by `wake_unseen`.
-const WAKE_UNSEEN: u32 = WM_APP + 1;
 
 /// Set when a key reached the window while it was in front without keyboard focus.
 static KEY_WITHOUT_FOCUS: AtomicBool = AtomicBool::new(false);
@@ -226,13 +186,6 @@ unsafe extern "system" fn frameless_filter(
         // Leaving the proposed window rectangle as it is makes it the client rectangle.
         WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
         WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => LRESULT(0),
-        WAKE_UNSEEN => {
-            set_visible_without_activating(hwnd, true);
-            unsafe {
-                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT);
-            }
-            LRESULT(0)
-        }
         // lparam -1 keeps DefWindowProc from repainting the frame; winit reads only wparam.
         WM_NCACTIVATE => pass_on(message, LPARAM(-1)),
         WM_NCHITTEST => {
@@ -259,7 +212,7 @@ unsafe extern "system" fn frameless_filter(
             if which == GWL_STYLE.0 {
                 change.styleNew = (change.styleNew & !FORBIDDEN_STYLES) | REQUIRED_STYLES;
             } else if which == GWL_EXSTYLE.0 {
-                change.styleNew = (change.styleNew | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
+                change.styleNew = (change.styleNew | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0) & !WS_EX_APPWINDOW.0;
                 if never_activate == 1 {
                     change.styleNew |= WS_EX_NOACTIVATE.0;
                 }
@@ -298,22 +251,8 @@ pub fn screen_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
     (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
 }
 
-/// Physical pixels per point on the window's monitor.
-pub fn scale(hwnd: HWND) -> f32 {
-    unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
-}
-
 pub fn is_visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() }
-}
-
-/// Runs the launcher's next frame at once although its window is hidden: eframe runs hidden
-/// windows only every 100 ms, so this makes the window visible first. Nothing appears on
-/// screen, since the window is clipped to nothing while the launcher is hidden.
-pub fn wake_unseen(hwnd: HWND) {
-    unsafe {
-        let _ = PostMessageW(Some(hwnd), WAKE_UNSEEN, WPARAM(0), LPARAM(0));
-    }
 }
 
 /// Shows or hides the window without making it the foreground window.
@@ -514,9 +453,4 @@ pub fn windows_key_is_down() -> bool {
     // The high bit (a negative value) means the key is down now.
     crate::hotkey::windows_key_held()
         || unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 }
-}
-
-/// The colour egui clears the window to, so the backdrop shows through.
-pub fn transparent_clear_color() -> [f32; 4] {
-    egui::Rgba::TRANSPARENT.to_array()
 }

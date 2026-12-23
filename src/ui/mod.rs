@@ -18,7 +18,7 @@ use crate::{
     api_key,
     config::{self, AnswerPosition, Backdrop, Config, LaunchHistory, LaunchTarget},
     file_search::{FileSearch, SearchOutcome},
-    glass::{Glass, Tint},
+    glass::{Glass, RoundedRect, Tint},
     hotkey,
     icons::IconCache,
     shell::{self, InstalledApp},
@@ -31,7 +31,6 @@ use crate::{
 };
 use chat_view::Chat;
 use search::{Search, Sources};
-use eframe::egui;
 use std::{
     collections::HashMap,
     sync::mpsc::{self, Receiver},
@@ -160,7 +159,7 @@ pub struct AnswerCard {
 }
 
 pub struct LauncherApp {
-    hwnd: Option<HWND>,
+    hwnd: HWND,
     pub config: Config,
     history: LaunchHistory,
     pub palette: theme::Palette,
@@ -173,8 +172,6 @@ pub struct LauncherApp {
     /// How far the view will have moved a frame from now as it rises into place: up,
     /// so 0 or less.
     entrance_rise_next_frame: f32,
-    /// The shapes the window is clipped to, in pixels.
-    window_clip: Vec<window::RoundedRect>,
 
     apps: Vec<InstalledApp>,
     apps_loaded_at: Option<Instant>,
@@ -265,35 +262,30 @@ pub struct LauncherApp {
 
 impl LauncherApp {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        ctx: &egui::Context,
+        hwnd: HWND,
         config: Config,
         show_on_start: bool,
         first_query: Option<String>,
         test_mode: Option<TestMode>,
     ) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        let hwnd = window::hwnd_from(cc);
-        signal::set_ui(ctx.clone(), hwnd);
-        let mut glass = None;
-        if let Some(hwnd) = hwnd {
-            window::make_launcher_window(hwnd, test_mode.is_some());
-            window::turn_off_dwm_frame(hwnd);
-            if !window::stop_raw_keyboard_input() {
-                event_log::write("Windows kept the launcher on raw keyboard input; Start may open on a Win tap");
-            }
-            window::clip_to_shapes(hwnd, &[]);
-            glass = Glass::new(hwnd).ok();
-            let glass_window = glass.as_ref().map(|g| g.window());
-            if test_mode.is_none() {
-                dismiss::spawn(hwnd, glass_window);
-            } else {
-                dismiss::remember_windows(hwnd, glass_window);
-            }
+        signal::set_ui(ctx.clone());
+        window::make_launcher_window(hwnd, test_mode.is_some());
+        window::turn_off_dwm_frame(hwnd);
+        if !window::stop_raw_keyboard_input() {
+            event_log::write("Windows kept the launcher on raw keyboard input; Start may open on a Win tap");
+        }
+        let glass = Glass::new(hwnd).ok();
+        let glass_window = glass.as_ref().map(|g| g.window());
+        if test_mode.is_none() {
+            dismiss::spawn(hwnd, glass_window);
+        } else {
+            dismiss::remember_windows(hwnd, glass_window);
         }
         let windows_colours = theme::WindowsColours::read();
         let palette = theme::Palette::new(&config.appearance, windows_colours, glass.is_some(), None);
-        theme::install_fonts(&ctx);
-        theme::apply_style(&ctx, &palette);
+        theme::install_fonts(ctx);
+        theme::apply_style(ctx, &palette);
 
         let wake = {
             let ctx = ctx.clone();
@@ -308,7 +300,6 @@ impl LauncherApp {
             glass,
             glass_shapes: Vec::new(),
             entrance_rise_next_frame: 0.0,
-            window_clip: Vec::new(),
             apps: Vec::new(),
             apps_loaded_at: None,
             apps_incoming: None,
@@ -355,7 +346,7 @@ impl LauncherApp {
             frame_number: 0,
             config,
         };
-        app.reload_apps(&ctx);
+        app.reload_apps(ctx);
         step_times::ended("launcher ready");
         if show_on_start {
             signal::request_toggle(signal::ToggleSource::StartedWithShow);
@@ -404,24 +395,21 @@ impl LauncherApp {
         if self.apps_loaded_at.is_none_or(|t| t.elapsed() > APP_LIST_MAX_AGE) {
             self.reload_apps(ctx);
         }
-        if let Some(hwnd) = self.hwnd {
-            match self.test_mode {
-                Some(test) => window::place_at(hwnd, test.position),
-                None => window::place_on_cursor_monitor(hwnd, (search_view::ANSWER_SPACE * ctx.pixels_per_point()).round() as i32),
-            }
-            // The screen behind what the shapes can cover: the room above the search box
-            // only when the card goes there.
-            let room = search_view::ANSWER_SPACE;
-            let tallest = search_view::tallest_height(self.config.search.rows_shown);
-            let (from_top, height) = if self.answers_above_search() { (0.0, room + tallest) } else { (room, tallest + self.answer_room()) };
-            let pixels = |points: f32| (points * ctx.pixels_per_point()).ceil() as i32;
-            step_times::ended("window placed");
-            self.brightness_behind = window::brightness_behind(hwnd, pixels(from_top), pixels(height));
-            step_times::ended("screen behind read");
+        match self.test_mode {
+            Some(test) => window::place_at(self.hwnd, test.position),
+            None => window::place_on_cursor_monitor(self.hwnd, (search_view::ANSWER_SPACE * ctx.pixels_per_point()).round() as i32),
         }
+        // The screen behind what the shapes can cover: the room above the search box
+        // only when the card goes there.
+        let room = search_view::ANSWER_SPACE;
+        let tallest = search_view::tallest_height(self.config.search.rows_shown);
+        let (from_top, height) = if self.answers_above_search() { (0.0, room + tallest) } else { (room, tallest + self.answer_room()) };
+        let pixels = |points: f32| (points * ctx.pixels_per_point()).ceil() as i32;
+        step_times::ended("window placed");
+        self.brightness_behind = window::brightness_behind(self.hwnd, pixels(from_top), pixels(height));
+        step_times::ended("screen behind read");
         self.refresh_palette(ctx);
-        self.set_window_visible(ctx, true);
-        step_times::ended("window shown");
+        self.visible = true;
         let now = Instant::now();
         self.focus = self.test_mode.is_none().then_some(FocusAttempts { shown_at: now, last: now, count: 0, tried_with_alt: false });
         // A request left from before this showing is stale.
@@ -435,7 +423,7 @@ impl LauncherApp {
         self.saved_keys = saved_keys();
     }
 
-    fn hide(&mut self, ctx: &egui::Context, reason: &str) {
+    fn hide(&mut self, reason: &str) {
         event_log::write(format_args!("hidden: {reason}"));
         dismiss::stop_watching();
         self.stop_recording_shortcut();
@@ -447,40 +435,12 @@ impl LauncherApp {
         if let Some(chat) = &mut self.chat {
             chat.stop_reply();
         }
-        self.set_window_visible(ctx, false);
+        window::set_visible_without_activating(self.hwnd, false);
+        self.visible = false;
         // Otherwise the last shapes would show for a frame before the next ones are set.
         if let Some(glass) = &mut self.glass {
             glass.clear();
         }
-        self.clip_windows(Vec::new());
-    }
-
-    /// Shows or hides the window without activating it; `take_focus_after_showing` takes
-    /// focus. Windows refuses an activating show from a background process.
-    fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
-        match self.hwnd {
-            Some(hwnd) => window::set_visible_without_activating(hwnd, visible),
-            None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible)),
-        }
-        self.visible = visible;
-    }
-
-    /// Hides the window again when `window::wake_unseen` woke the launcher and nothing
-    /// showed it.
-    fn hide_if_woken_for_nothing(&self) {
-        if let Some(hwnd) = self.hwnd.filter(|&hwnd| !self.visible && window::is_visible(hwnd)) {
-            window::set_visible_without_activating(hwnd, false);
-        }
-    }
-
-    /// Clips the window, and the glass window under it, to `clip`; clicks outside it reach
-    /// the windows behind.
-    fn clip_windows(&mut self, clip: Vec<window::RoundedRect>) {
-        let windows = self.hwnd.into_iter().chain(self.glass.as_ref().map(Glass::window));
-        for hwnd in windows {
-            window::clip_to_shapes(hwnd, &clip);
-        }
-        self.window_clip = clip;
     }
 
     fn refresh_palette(&mut self, ctx: &egui::Context) {
@@ -493,7 +453,8 @@ impl LauncherApp {
 
     /// A shape with glass behind it, and `outline` inside its edge. The glass window draws
     /// the tint; without glass, the tint is a shape of its own reaching the edge, since egui
-    /// draws no fill under an inside outline.
+    /// draws no fill under an inside outline. Over the glass it is all but clear, and there to
+    /// catch clicks, which pass through a window's clear pixels.
     pub fn glass_shape(&mut self, rect: egui::Rect, corner_radius: f32, outline: egui::Stroke) -> egui::Shape {
         self.moving_glass_shape(rect, rect, corner_radius, outline)
     }
@@ -509,10 +470,8 @@ impl LauncherApp {
         let corner_radius = fit(rect);
         let corners = egui::CornerRadius::same(corner_radius.round() as u8);
         let outline = egui::Shape::Rect(egui::epaint::RectShape::stroke(rect, corners, outline, egui::StrokeKind::Inside));
-        if self.shows_glass() {
-            return outline;
-        }
-        let tint = egui::Shape::Rect(egui::epaint::RectShape::filled(rect, corners, self.palette.tint));
+        let tint = if self.shows_glass() { egui::Color32::from_black_alpha(1) } else { self.palette.tint };
+        let tint = egui::Shape::Rect(egui::epaint::RectShape::filled(rect, corners, tint));
         egui::Shape::Vec(vec![tint, outline])
     }
 
@@ -520,35 +479,21 @@ impl LauncherApp {
         self.glass.is_some() && self.config.appearance.backdrop == Backdrop::Glass
     }
 
-    /// Puts glass behind this frame's shapes and clips the window to them. Open menus
-    /// and tooltips are added to the clip, but get no glass (they are nearly opaque).
-    fn update_window_shape(&mut self, ctx: &egui::Context) {
+    /// Puts glass behind this frame's shapes.
+    fn update_glass(&mut self, ctx: &egui::Context) {
         let scale = ctx.pixels_per_point();
-        let to_pixels = |rect: egui::Rect, radius: f32| window::RoundedRect {
+        let shows_glass = self.shows_glass();
+        let Some(glass) = &mut self.glass else { return };
+        let in_pixels = |&(rect, radius): &(egui::Rect, f32)| RoundedRect {
             x: rect.min.x * scale,
             y: rect.min.y * scale,
             width: rect.width() * scale,
             height: rect.height() * scale,
             corner_radius: radius * scale,
         };
-        let shapes: Vec<window::RoundedRect> = self.glass_shapes.iter().map(|(rect, radius)| to_pixels(*rect, *radius)).collect();
-        if let Some(glass) = &mut self.glass {
-            let wants_glass = self.config.appearance.backdrop == Backdrop::Glass;
-            let [r, g, b, a] = self.palette.tint.to_srgba_unmultiplied();
-            glass.set_shapes(if wants_glass { &shapes } else { &[] }, Tint { r, g, b, a });
-        }
-
-        // A new region takes effect a frame after what egui drew with it, so while shapes
-        // move the window is clipped only to its rectangle.
-        let clip = if motion::moving(ctx) {
-            vec![to_pixels(ctx.input(|i| i.content_rect()), 0.0)]
-        } else {
-            let menu_radius = f32::from(ctx.global_style().visuals.menu_corner_radius.nw);
-            shapes.into_iter().chain(popups(ctx).into_iter().map(|rect| to_pixels(rect, menu_radius))).collect()
-        };
-        if clip != self.window_clip {
-            self.clip_windows(clip);
-        }
+        let shapes: Vec<RoundedRect> = if shows_glass { self.glass_shapes.iter().map(in_pixels).collect() } else { Vec::new() };
+        let [r, g, b, a] = self.palette.tint.to_srgba_unmultiplied();
+        glass.set_shapes(&shapes, Tint { r, g, b, a });
     }
 
     fn receive_background_work(&mut self, ctx: &egui::Context) {
@@ -669,7 +614,7 @@ impl LauncherApp {
         self.pin_search.start(&mut self.file_search, &self.config.search, &sources);
     }
 
-    fn launch(&mut self, ctx: &egui::Context, target: LaunchTarget, as_admin: bool) {
+    fn launch(&mut self, target: LaunchTarget, as_admin: bool) {
         let launched = if as_admin { shell::launch_as_admin(&target) } else { shell::launch(&target) };
         if launched {
             self.history.record_launch(&target);
@@ -678,17 +623,17 @@ impl LauncherApp {
             {
                 self.file_search.record_opened(path, &self.config.search.everything_instance);
             }
-            self.hide(ctx, "launched a result");
+            self.hide("launched a result");
         }
     }
 
     pub fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
-            Action::Launch(target) => self.launch(ctx, target, false),
-            Action::LaunchAsAdmin(target) => self.launch(ctx, target, true),
+            Action::Launch(target) => self.launch(target, false),
+            Action::LaunchAsAdmin(target) => self.launch(target, true),
             Action::Reveal(target) => {
                 if shell::reveal_in_explorer(&target) {
-                    self.hide(ctx, "showed a result in its folder");
+                    self.hide("showed a result in its folder");
                 }
             }
             Action::CopyPath(target) => ctx.copy_text(target.file_path().unwrap_or_else(|| target.shell_path())),
@@ -723,7 +668,7 @@ impl LauncherApp {
                 }
             }
             Action::CopyText(text) => ctx.copy_text(text),
-            Action::Hide => self.hide(ctx, "Escape"),
+            Action::Hide => self.hide("Escape"),
             Action::Ask => {
                 // A failed answer is asked again; one that arrived or is arriving is kept.
                 let question = self.search.text.trim();
@@ -752,7 +697,7 @@ impl LauncherApp {
             Action::RevealSettingsFile => {
                 let path = config::config_path().display().to_string();
                 if shell::reveal_in_explorer(&LaunchTarget::Path { path }) {
-                    self.hide(ctx, "showed the settings file");
+                    self.hide("showed the settings file");
                 }
             }
             Action::RemoveApiKey => {
@@ -852,7 +797,7 @@ impl LauncherApp {
 
     /// Sizes the window to its content's height and the configured width. It grows at
     /// once to the height the content is moving to, and shrinks only once nothing moves;
-    /// the window region already hides whatever is not drawn.
+    /// the window is clear wherever nothing is drawn.
     fn fit_height(&mut self, ctx: &egui::Context, shown: f32, settled: f32) {
         let wanted = shown.max(settled).ceil();
         let height = if motion::moving(ctx) { wanted.max(self.last_height) } else { wanted };
@@ -879,11 +824,8 @@ impl LauncherApp {
     /// Asks for focus every frame after showing, until the window is in front or
     /// `FOCUS_ATTEMPT_WINDOW` has passed, and logs how that went.
     fn take_focus_after_showing(&mut self, ctx: &egui::Context) {
-        let (Some(hwnd), Some(focus)) = (self.hwnd, &mut self.focus) else { return };
-        if !window::is_visible(hwnd) {
-            ctx.request_repaint();
-            return;
-        }
+        let hwnd = self.hwnd;
+        let Some(focus) = &mut self.focus else { return };
         // Taking focus while a Windows key is down lets Windows open Start when it comes up.
         if window::windows_key_is_down() {
             ctx.request_repaint_after(FOCUS_RETRY_INTERVAL);
@@ -924,7 +866,7 @@ impl LauncherApp {
     }
 
     /// Acts on the dismiss thread's requests.
-    fn hide_when_dismissed(&mut self, ctx: &egui::Context) {
+    fn hide_when_dismissed(&mut self) {
         let Some(reason) = signal::take_hide_request() else { return };
         if !self.visible || self.test_mode.is_some() || !self.config.behaviour.hide_when_focus_lost {
             return;
@@ -934,12 +876,19 @@ impl LauncherApp {
             HideReason::ClickedOutside { on } => format!("clicked outside, on {}", describe(on)),
             HideReason::OtherWindowInFront { window } => format!("{} came to the front", describe(window)),
         };
-        self.hide(ctx, &why);
+        self.hide(&why);
     }
 }
 
-impl eframe::App for LauncherApp {
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+/// What `event_loop` calls for each frame.
+impl LauncherApp {
+    /// Whether the launcher is meant to be on screen; its window follows once a frame of it
+    /// has been painted.
+    pub fn is_shown(&self) -> bool {
+        self.visible
+    }
+
+    pub fn adjust_input(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if self.test_mode.is_none() {
             return;
         }
@@ -951,20 +900,20 @@ impl eframe::App for LauncherApp {
         raw_input.events.extend(injected);
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Runs before each frame is drawn, and while the launcher is hidden.
+    pub fn logic(&mut self, ctx: &egui::Context) {
         step_times::ended("frame began");
         self.frame_number += 1;
         self.send_settled_reply(ctx);
         if let Some(source) = signal::take_toggle_request() {
-            if self.visible { self.hide(ctx, source.label()) } else { self.show(ctx, source.label()) }
+            if self.visible { self.hide(source.label()) } else { self.show(ctx, source.label()) }
         }
-        self.hide_when_dismissed(ctx);
+        self.hide_when_dismissed();
         if window::take_key_without_focus() {
             event_log::write(format_args!(
                 "a key arrived while the window was in front without keyboard focus; passed on as a plain key, focus given"
             ));
         }
-        self.hide_if_woken_for_nothing();
         self.receive_background_work(ctx);
         self.receive_recorded_shortcut(ctx);
         if self.search.needs_search() {
@@ -976,7 +925,7 @@ impl eframe::App for LauncherApp {
         self.ask_once_typing_pauses(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    pub fn draw_frame(&mut self, ui: &mut egui::Ui) {
         self.draw(ui);
         step_times::ended("frame drawn");
         if self.pending_reply.is_some() {
@@ -984,25 +933,22 @@ impl eframe::App for LauncherApp {
         }
     }
 
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        window::transparent_clear_color()
+    /// Runs once the window holds the frame just drawn. Shows the window without activating
+    /// it (Windows refuses an activating show from a background process), then takes focus.
+    pub fn frame_shown(&mut self, ctx: &egui::Context) {
+        if !window::is_visible(self.hwnd) {
+            window::set_visible_without_activating(self.hwnd, true);
+            step_times::ended("window shown");
+        }
+        self.take_focus_after_showing(ctx);
     }
-}
 
-impl LauncherApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         motion::start_frame(&ctx);
         if !self.visible {
             return;
         }
-        // Shown on a monitor of another scale, which egui knows from the next frame on.
-        let scale_for_egui = ctx.native_pixels_per_point().unwrap_or(1.0);
-        if self.hwnd.is_some_and(|hwnd| (window::scale(hwnd) - scale_for_egui).abs() > 0.01) {
-            ctx.request_repaint();
-            return;
-        }
-        self.take_focus_after_showing(&ctx);
         self.track_pointer(&ctx);
         if self.view != self.drawn_view {
             self.drawn_view = self.view;
@@ -1020,9 +966,9 @@ impl LauncherApp {
         self.glass_shapes.clear();
         let mut actions = Vec::new();
         self.settings_scrolling = false;
-        if let (Some(right), Some(hwnd)) = (self.window_shift_right.take(), self.hwnd) {
-            let (x, y, _, _) = window::screen_rect(hwnd);
-            window::place_at(hwnd, (x + right, y));
+        if let Some(right) = self.window_shift_right.take() {
+            let (x, y, _, _) = window::screen_rect(self.hwnd);
+            window::place_at(self.hwnd, (x + right, y));
         }
         let content_area = ui.max_rect().shrink(EDGE_MARGIN).translate(egui::vec2(0.0, rise));
         let answer_space = search_view::ANSWER_SPACE;
@@ -1038,7 +984,7 @@ impl LauncherApp {
         if self.view == View::Search && self.answers_above_search() {
             ui.scope_builder(egui::UiBuilder::new().max_rect(answer_area), |ui| search_view::answer_above_search(self, ui, &mut actions));
         }
-        self.update_window_shape(&ctx);
+        self.update_glass(&ctx);
         for action in actions {
             self.apply(&ctx, action);
         }
@@ -1056,15 +1002,3 @@ struct FocusAttempts {
     tried_with_alt: bool,
 }
 
-/// The open menus and tooltips.
-fn popups(ctx: &egui::Context) -> Vec<egui::Rect> {
-    ctx.memory(|memory| {
-        memory
-            .areas()
-            .visible_layer_ids()
-            .into_iter()
-            .filter(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip))
-            .filter_map(|layer| memory.area_rect(layer.id))
-            .collect()
-    })
-}

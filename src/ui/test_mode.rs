@@ -13,7 +13,6 @@ use crate::{
     test_control::Command,
     window,
 };
-use eframe::egui;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +42,7 @@ impl LauncherApp {
                 }
                 Command::Hide => {
                     if self.visible {
-                        self.hide(ctx, "test command");
+                        self.hide("test command");
                     }
                 }
                 Command::Query(text) => {
@@ -60,7 +59,7 @@ impl LauncherApp {
                     input.extend(events);
                 }
                 Command::ClickTarget { x, y } => {
-                    let (left, top, _, _) = self.hwnd.map(window::screen_rect).unwrap_or_default();
+                    let (left, top, _, _) = window::screen_rect(self.hwnd);
                     let point = windows::Win32::Foundation::POINT { x: left + x, y: top + y };
                     let lands = match dismiss::window_outside_launcher_at(point) {
                         Some(under) => format!("outside, on {}", event_log::program_of(under)),
@@ -93,13 +92,11 @@ impl LauncherApp {
 
     /// What the launcher is still waiting for before a test command is answered.
     fn unsettled_reasons(&self, ctx: &egui::Context) -> Vec<&'static str> {
-        let window_matches = self.hwnd.is_none_or(|hwnd| {
-            let visible = window::is_visible(hwnd);
-            let (_, _, width, height) = window::screen_rect(hwnd);
-            let points = |pixels: i32| pixels as f32 / ctx.pixels_per_point();
-            visible == self.visible
-                && (!visible || ((points(height) - self.last_height).abs() < 1.5 && (points(width) - self.last_width).abs() < 1.5))
-        });
+        let visible = window::is_visible(self.hwnd);
+        let (_, _, width, height) = window::screen_rect(self.hwnd);
+        let points = |pixels: i32| pixels as f32 / ctx.pixels_per_point();
+        let size_matches = (points(height) - self.last_height).abs() < 1.5 && (points(width) - self.last_width).abs() < 1.5;
+        let window_matches = visible == self.visible && (!visible || size_matches);
         [
             (self.search.needs_search(), "search to run"),
             (self.settings_scrolling, "settings to stop scrolling"),
@@ -149,7 +146,7 @@ impl LauncherApp {
 
     fn describe_state(&self, ctx: &egui::Context) -> String {
         let scale = ctx.pixels_per_point();
-        let (x, y, width, height) = self.hwnd.map(window::screen_rect).unwrap_or_default();
+        let (x, y, width, height) = window::screen_rect(self.hwnd);
         let shapes: Vec<String> = self
             .glass_shapes
             .iter()

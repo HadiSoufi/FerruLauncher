@@ -3,7 +3,7 @@
 //! texture pixel lands on one screen pixel.
 
 use crate::{config::LaunchTarget, shell, signal::lock, step_times};
-use eframe::egui::{self, ColorImage, Pos2, Rect, TextureHandle, TextureId, TextureOptions, pos2, vec2};
+use egui::{ColorImage, Pos2, Rect, TextureHandle, TextureId, TextureOptions, pos2, vec2};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},

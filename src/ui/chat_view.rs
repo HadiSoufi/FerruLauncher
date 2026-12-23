@@ -9,7 +9,7 @@ use super::{
     widgets::{self, PAGE_HEADER_HEIGHT, PAGE_HEIGHT, icon_button},
 };
 use crate::answers::{AnswerEnd, Speaker, Turn};
-use eframe::egui::{self, Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
+use egui::{Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 
 const REPLY_BOX_HEIGHT: f32 = 44.0;
 /// Your messages are at most this share of the page's width.

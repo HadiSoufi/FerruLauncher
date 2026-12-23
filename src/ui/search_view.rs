@@ -15,7 +15,7 @@ use crate::{
     config::{AnswerPosition, LaunchTarget},
     ranking::ResultKind,
 };
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect,
     Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, text::LayoutJob, vec2,
 };

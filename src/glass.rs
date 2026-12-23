@@ -2,7 +2,7 @@
 //! beneath the launcher's (compositor visuals draw above a window's own pixels). Each shape is
 //! a container clipped to it, holding the host backdrop brush and the tint above it.
 
-use crate::window::{self, RoundedRect};
+use crate::window;
 use windows::{
     System::DispatcherQueueController,
     UI::Composition::{
@@ -23,14 +23,24 @@ use windows::{
             Shell::{DefSubclassProc, SetWindowSubclass},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, RegisterClassW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-                SetWindowPos, WINDOW_EX_STYLE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_NOACTIVATE,
-                WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                LWA_ALPHA, SetLayeredWindowAttributes, SetWindowPos, WINDOW_EX_STYLE, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
     core::{BOOL, Interface, Result, w},
 };
 use windows_numerics::{Vector2, Vector3};
+
+/// A rounded rectangle in physical pixels, relative to the window's client area.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RoundedRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub corner_radius: f32,
+}
 
 /// The tint laid over the blur, as straight (not premultiplied) RGBA.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -169,14 +179,17 @@ unsafe extern "system" fn backdrop_window_procedure(hwnd: HWND, message: u32, wp
 }
 
 /// A borderless window with no pixels of its own (no redirection bitmap), which never
-/// takes focus and stays out of Alt+Tab.
+/// takes focus, stays out of Alt+Tab and lets every click through (layered and transparent).
 fn create_backdrop_window() -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW { lpfnWndProc: Some(backdrop_window_procedure), hInstance: instance.into(), lpszClassName: w!("FerruLauncherGlass"), ..Default::default() };
         RegisterClassW(&class);
-        let ex_style: WINDOW_EX_STYLE = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let ex_style: WINDOW_EX_STYLE =
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT;
         let hwnd = CreateWindowExW(ex_style, w!("FerruLauncherGlass"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None)?;
+        // A layered window stays invisible until its opacity is set.
+        SetLayeredWindowAttributes(hwnd, Default::default(), 255, LWA_ALPHA)?;
         window::set_attribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &BOOL(1));
         window::remove_dwm_border(hwnd);
         window::turn_off_animations(hwnd);

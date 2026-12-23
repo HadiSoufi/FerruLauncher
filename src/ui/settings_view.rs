@@ -15,7 +15,7 @@ use crate::{
     hotkey,
     shortcut::{Modifier, Shortcut},
 };
-use eframe::egui::{
+use egui::{
     self, Align, Align2, Color32, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, UiBuilder,
     pos2, vec2,
 };
