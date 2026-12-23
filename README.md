@@ -9,7 +9,7 @@ A fast, glassy app launcher for Windows. Tap the Windows key, start typing, pres
 ## What it does
 
 - **Opens with a tap of the Windows key**, or any shortcut you choose. Win+E, Win+L and the rest keep working.
-- **Finds apps, files and folders** by name or by where they are. File search uses [Everything](https://www.voidtools.com) 1.5 when it is running, and Windows Search otherwise.
+- **Finds apps, files and folders** by name or by where they are. File search uses Windows Search, or [Everything](https://www.voidtools.com) 1.5 if you have it running. Everything is a separate download.
 - **Lists your Steam games** with your apps.
 - **Keeps favourites one key away.** Pin anything, and drag pins into the order you like.
 - **Answers questions**, if you connect an AI provider.
@@ -45,7 +45,7 @@ By default a question is sent once you pause typing. Turn off **Auto-ask AI** to
 ## If something goes wrong
 
 - **Windows Defender blocks it.** It can mistake the launcher for `Trojan:Win32/Bearfoos.A!ml`, a guess made by machine learning. You can read the code here and [build it yourself](#building-it).
-- **Files don't show up in the results.** Keep `Everything3_x64.dll` in the same folder as `launcher.exe`. Everything 1.4 is too old; without 1.5, Windows Search is used.
+- **Results don't come from Everything.** Install Everything 1.5 (1.4 is too old) and have it running. Keep `Everything3_x64.dll` in the same folder as `launcher.exe`: it is the small library that connects to Everything, not Everything itself.
 
 ## Building it
 
