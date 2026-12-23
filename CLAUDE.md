@@ -14,12 +14,13 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   frame is painted. `src/painter.rs`: paints egui's triangles in memory by the rules of
   its OpenGL painter. `src/layered.rs`: hands Windows the picture and the window's size
   together (UpdateLayeredWindow).
-- `src/gpu.rs`: draws the frames through OpenGL instead (glutin, egui_glow) while the
+- `src/gpu.rs`: draws the frames through Vulkan instead (wgpu, egui-wgpu) while the
   Hardware acceleration setting (`behaviour.hardware_acceleration`, off by default) is on.
   `event_loop` switches between the two before a frame, without a restart: `painter` keeps
   every texture in both modes, and the window stops being layered and is clipped to its
-  shapes (a window region) instead. If OpenGL does not start, the processor goes on
-  drawing and the setting says so.
+  shapes (a window region) instead. If Vulkan does not start, has no see-through windows
+  (which not every driver offers), or reports an error later, the processor draws and the
+  setting says so.
 - `src/hotkey.rs`: the launch shortcut (`hotkeys.launch_with` in the config). A modifier
   tapped on its own (Win by default) is caught by a low-level keyboard hook, a
   combination is registered with RegisterHotKey, and settings shows when Windows refuses
@@ -139,11 +140,14 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   250 times a second then, and shows a picture handed over from memory 6.6 ms later
   (median). With the card full, the search box was on screen 148 ms after a show command
   and is now after 43 ms; the highlight moved 340 ms after an arrow key and now 60 ms.
-  With hardware acceleration on, the arrow key takes 81 to 156 ms (`gpu` does not wait for
-  the monitor's refresh, as eframe did) and memory settles near 150 MB. eframe also ran a hidden window only every 100 ms, which delayed opening.
-- Vulkan (through egui-wgpu) was tried in place of OpenGL with the card full: the arrow key
-  took 323 and 327 ms in two runs, the first results after a key 92 ms against 33, opening
-  about the same, and the exe grew by 6 MB. Direct3D 12 through the same library: 215 ms.
+  Hardware acceleration was measured later, below. eframe also ran a hidden window only every 100 ms, which delayed opening.
+- Ways of drawing compared in turn, five rounds, with the card full (search box on screen
+  after a show command, then the highlight moving after an arrow key): processor 43 and
+  57 ms, Vulkan 129 and 157, OpenGL 204 and 159, Direct3D 12 424 for the arrow key (it
+  showed the previous picture at opening). Working a frame out took the processor under
+  1 ms with Vulkan; the rest is waiting for the card. Vulkan needs two frames queued
+  (`desired_maximum_frame_latency`): with one, the arrow key took 337 ms. Mailbox opened
+  sooner than Immediate (214 ms). Not measured with an idle card.
 - Changing WS_EX_LAYERED on a window that is showing drops it behind the other windows, so
   `window::set_layered` puts it back on top.
 - Clicks go through a layered window's clear pixels to whatever is behind, so every shape

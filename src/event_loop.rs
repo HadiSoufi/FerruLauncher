@@ -227,19 +227,22 @@ impl RunningLauncher {
         if self.app.is_shown() {
             self.follow_hardware_acceleration();
             let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
-            let problem = match &mut self.gpu {
-                Some(gpu) => {
-                    let clip = self.app.window_clip(&self.ctx);
-                    gpu.show([width, height], output.pixels_per_point, &primitives, clip).err().map(|e| e.to_string())
+            if let Some(gpu) = &mut self.gpu {
+                let clip = self.app.window_clip(&self.ctx);
+                if let Err(problem) = gpu.show([width, height], output.pixels_per_point, &primitives, clip) {
+                    event_log::write(format_args!("hardware acceleration stopped: {problem}"));
+                    self.app.graphics_card_problem = Some("The graphics card stopped responding".into());
+                    self.gpu = None;
                 }
-                None => {
-                    let (painter, scale) = (&self.painter, output.pixels_per_point);
-                    let shown = self.picture.show(self.hwnd, width as usize, height as usize, |picture| painter.paint(picture, scale, &primitives));
-                    shown.err().map(|e| e.to_string())
+            }
+            if self.gpu.is_none() {
+                let painter = &self.painter;
+                let shown = self.picture.show(self.hwnd, width as usize, height as usize, |picture| {
+                    painter.paint(picture, output.pixels_per_point, &primitives);
+                });
+                if let Err(error) = shown {
+                    event_log::write(format_args!("Windows refused the window's picture: {error}"));
                 }
-            };
-            if let Some(problem) = problem {
-                event_log::write(format_args!("a frame could not be shown: {problem}"));
             }
             step_times::ended("picture handed to Windows");
             self.last_shown_frame = Some(Instant::now());
