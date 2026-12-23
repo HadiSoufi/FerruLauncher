@@ -805,6 +805,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrulauncher"
+version = "0.2.0"
+dependencies = [
+ "anthropic",
+ "eframe",
+ "libloading 0.9.1",
+ "raw-window-handle",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "windows",
+ "windows-numerics",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1468,23 +1485,6 @@ dependencies = [
  "euclid",
  "polycool",
  "smallvec",
-]
-
-[[package]]
-name = "launcher"
-version = "0.1.0"
-dependencies = [
- "anthropic",
- "eframe",
- "libloading 0.9.1",
- "raw-window-handle",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "windows",
- "windows-numerics",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-# Launcher
+# FerruLauncher
 
 A Windows app launcher: tap the Windows key, type, and get installed apps plus
 Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
@@ -6,8 +6,8 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
 
 ## Layout
 
-- `src/main.rs`: arguments, single instance (mutex `Local\Launcher.SingleInstance`,
-  toggle event `Local\Launcher.Toggle`), window creation.
+- `src/main.rs`: arguments, single instance (mutex `Local\FerruLauncher.SingleInstance`,
+  toggle event `Local\FerruLauncher.Toggle`), window creation.
 - `src/hotkey.rs`: the launch shortcut (`hotkeys.launch_with` in the config). A modifier
   tapped on its own (Win by default) is caught by a low-level keyboard hook, a
   combination is registered with RegisterHotKey, and settings shows when Windows refuses
@@ -41,11 +41,11 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   ranks below every name match. `src/ui/search.rs`: a search box's state (`Search`, one
   for the main box and one for the Pinned page's) and the results it ranks: matching pins
   first, then apps, Steam games and files. `src/config.rs`:
-  `%APPDATA%\Launcher\config.toml` and `history.json`.
+  `%APPDATA%\FerruLauncher\config.toml` and `history.json`.
 - `src/window.rs`: DWM settings, window region, tool-window styles, placement, focus,
   reading the screen behind the window. `src/ui/`: the egui views; `ui/theme.rs` picks
   the tint opacity.
-- `src/glass.rs`: the blurred glass, drawn by a second window ("LauncherGlass") kept just
+- `src/glass.rs`: the blurred glass, drawn by a second window ("FerruLauncherGlass") kept just
   below the launcher's window, through Windows.UI.Composition's host backdrop brush.
   Composition visuals draw above a window's own pixels, so the glass cannot live in the
   egui window itself.
@@ -107,7 +107,7 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
 - `docs/`: the README's screenshots, taken with `drive.py` over a made-up wallpaper with
   sample files. The repository is public, so none may show anyone's own files or games.
 - `src/api_key.rs`: an API key per provider, in Windows Credential Manager as
-  "Launcher/<provider> API key", entered on the settings page. Without one, Anthropic uses
+  "FerruLauncher/<provider> API key", entered on the settings page. Without one, Anthropic uses
   the SDK's own search (ANTHROPIC_API_KEY, then an `ant auth login` profile) and the
   others their environment variable (OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY);
   a custom server may need none.
@@ -136,7 +136,7 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   input queues are attached, focus is given after each focus attempt, and the frameless
   filter passes a system key without Alt on as a plain key and gives focus, logging it.
   Test mode never has focus, so it cannot show this.
-- A classic gradient title bar (accent colour, 22px, "Launcher", no icon or buttons)
+- A classic gradient title bar (accent colour, 22px, with the window's name, no icon or buttons)
   appeared inside the real window, clipped to its region: for about a frame at opening,
   for as long as Windows refused it focus, and when the pointer moved over the top of the
   window while it was not in front. It was DefWindowProc's frame painting, though the
@@ -237,7 +237,7 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
 ## Running and testing
 
 - `python tools/drive.py [--background checker|black|white] STEP...` runs a test copy
-  (`launcher --test`) and drives it. Use this: the computer stays usable meanwhile.
+  (`ferrulauncher --test`) and drives it. Use this: the computer stays usable meanwhile.
   The test copy has its own data folder, a fixed position (bottom-right of the primary
   monitor), never takes focus, never hides by itself, and ignores the real mouse and
   keyboard; it takes commands over a local TCP connection and replies once two frames in
@@ -279,25 +279,25 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   started; only its click-target check is reachable), and its no-activate
   style alone keeps the Windhawk mod away, so it does not cover the normal window's
   eligibility for that mod.
-- Installed copy: `%LOCALAPPDATA%\Programs\Launcher\launcher.exe`, in the HKCU Run key
-  as "Launcher". `tools/install.ps1` copies a release build there, writes the Run entry
+- Installed copy: `%LOCALAPPDATA%\Programs\FerruLauncher\ferrulauncher.exe`, in the HKCU Run key
+  as "FerruLauncher". `tools/install.ps1` copies a release build there, writes the Run entry
   and `start_with_windows = true`, and starts it. Run it from the Terminal panel, not
   from Bash: this app's writes to AppData and HKCU go to a private copy. It refuses to
   overwrite a running copy (the launcher has no Quit command; use Task Manager). `taskkill` without `/F`
   does not end it.
-- `tools/package.ps1` builds the ZIP to publish (`target\package\launcher-<version>-windows-x64.zip`)
+- `tools/package.ps1` builds the ZIP to publish (`target\package\ferrulauncher-<version>-windows-x64.zip`)
   from copies of the dependencies under `target`, with the C runtime linked in, and stops
   if the exe holds paths under the profile folder. Test it with
   `drive.py --exe <absolute path>` on the unpacked copy.
 - Windows Defender has quarantined release builds as `Trojan:Win32/Bearfoos.A!ml`, a
   machine-learning detection (reported to Microsoft as a false positive, December 2026).
-  A launcher.exe that vanishes or cannot be read is this.
-- `launcher --show --no-hotkeys --query TEXT`: shows at once with TEXT typed and
+  A ferrulauncher.exe that vanishes or cannot be read is this.
+- `ferrulauncher --show --no-hotkeys --query TEXT`: shows at once with TEXT typed and
   without the global hotkeys, so it can run beside another launcher.
-  `launcher --toggle` shows or hides a running copy.
+  `ferrulauncher --toggle` shows or hides a running copy.
 - `tools/capture_launcher.ps1 -OutFile x.png` screenshots the launcher. The
   computer-use screenshot does not show it (it is a tool window).
-- `tools/windows_of.py launcher.exe` prints whether the window is visible and whether
+- `tools/windows_of.py ferrulauncher.exe` prints whether the window is visible and whether
   it has focus.
 - `tools/send_keys.py ctrl+p down text:abc` types into the real launcher window with OS
   key events. It checks before every key event that the launcher has focus and stops

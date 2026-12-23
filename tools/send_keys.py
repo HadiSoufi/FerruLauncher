@@ -1,7 +1,7 @@
 """Sends key chords to the launcher window, and only to it.
 
 Before every single key event it checks that the foreground window belongs to
-launcher.exe; if not, it releases any modifiers it is holding and exits without
+ferrulauncher.exe; if not, it releases any modifiers it is holding and exits without
 sending anything more.
 
 Usage: send_keys.py ctrl+p down back back text:hello
@@ -21,7 +21,7 @@ class INPUT(ctypes.Structure):
     _anonymous_ = ("u",)
     _fields_ = [("type", wt.DWORD), ("u", _U)]
 
-out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq launcher.exe"], capture_output=True, text=True).stdout
+out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq ferrulauncher.exe"], capture_output=True, text=True).stdout
 LAUNCHER_PIDS = {int(l.split('","')[1]) for l in out.splitlines() if l.startswith('"')}
 held_modifiers = []
 

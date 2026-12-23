@@ -13,7 +13,7 @@ KEYBOARD_STAND_IN = 0x4C41_554E
 VK_LWIN, VK_ESCAPE, VK_SHIFT = 0x5B, 0x1B, 0x10
 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 1, 2
 START_PROGRAMS = {"SearchHost.exe", "StartMenuExperienceHost.exe"}
-LOG = os.path.join(os.environ["APPDATA"], "Launcher", "events.log")
+LOG = os.path.join(os.environ["APPDATA"], "FerruLauncher", "events.log")
 
 
 class KI(ctypes.Structure):
@@ -53,8 +53,8 @@ def program_of(hwnd):
 
 
 def launcher_running():
-    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq launcher.exe"], capture_output=True, text=True).stdout
-    return '"launcher.exe"' in out
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq ferrulauncher.exe"], capture_output=True, text=True).stdout
+    return '"ferrulauncher.exe"' in out
 
 
 def watch_front(timeline, stop, started):
@@ -94,7 +94,7 @@ def one_run(rng, taps):
     front_now = program_of(user32.GetForegroundWindow())
     # Close whatever the mash left open: Escape closes Start, and hides the launcher.
     for _ in range(2):
-        if program_of(user32.GetForegroundWindow()) in START_PROGRAMS | {"launcher.exe"}:
+        if program_of(user32.GetForegroundWindow()) in START_PROGRAMS | {"ferrulauncher.exe"}:
             send_key(VK_ESCAPE, False)
             send_key(VK_ESCAPE, True)
             time.sleep(0.3)
@@ -114,7 +114,7 @@ def main():
     ap.add_argument("--without-launcher", action="store_true", help="mash with no launcher running, for controls")
     args = ap.parse_args()
     if not args.without_launcher and not launcher_running():
-        sys.exit("launcher.exe is not running; nothing sent")
+        sys.exit("ferrulauncher.exe is not running; nothing sent")
     rng = random.Random(args.seed)
     opened_runs = 0
     for run in range(args.runs):

@@ -43,7 +43,7 @@ Options:
   --config FILE         use this config.toml (default: built-in test config, with
                         Calculator pinned)
   --out DIR             where captures go (default: %TEMP%/launcher-test/captures)
-  --exe PATH            launcher executable (default: target/debug/launcher.exe)
+  --exe PATH            launcher executable (default: target/debug/ferrulauncher.exe)
 """
 import argparse, ctypes, ctypes.wintypes as wt, os, shutil, socket, struct, subprocess, sys, time, zlib
 
@@ -152,9 +152,9 @@ def windows_of(pid):
         if owner.value == pid:
             title = ctypes.create_unicode_buffer(64); user32.GetWindowTextW(hwnd, title, 64)
             cls = ctypes.create_unicode_buffer(64); user32.GetClassNameW(hwnd, cls, 64)
-            if title.value == "Launcher":
+            if title.value == "FerruLauncher":
                 found["launcher"] = hwnd
-            elif cls.value == "LauncherGlass":
+            elif cls.value == "FerruLauncherGlass":
                 found["glass"] = hwnd
         return True
     user32.EnumWindows(visit, 0)
@@ -208,7 +208,7 @@ def main():
     parser.add_argument("--background", choices=["checker", "black", "white", "desktop"], default="desktop")
     parser.add_argument("--config")
     parser.add_argument("--out", default=os.path.join(os.environ["TEMP"], "launcher-test", "captures"))
-    parser.add_argument("--exe", default=os.path.join(PROJECT, "target", "debug", "launcher.exe"))
+    parser.add_argument("--exe", default=os.path.join(PROJECT, "target", "debug", "ferrulauncher.exe"))
     parser.add_argument("steps", nargs="+")
     options = parser.parse_args()
 

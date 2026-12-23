@@ -31,12 +31,12 @@ use windows::{
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
 /// Command-line usage:
-///   launcher            start in the background (does nothing if already running)
-///   launcher --show     start and show the window straight away
-///   launcher --toggle   show or hide the running launcher
-///   launcher --no-hotkeys   start without the global hotkeys (for testing beside another launcher)
-///   launcher --show --query TEXT   show with TEXT already typed (for testing)
-///   launcher --test --at X,Y --data-dir DIR
+///   ferrulauncher            start in the background (does nothing if already running)
+///   ferrulauncher --show     start and show the window straight away
+///   ferrulauncher --toggle   show or hide the running launcher
+///   ferrulauncher --no-hotkeys   start without the global hotkeys (for testing beside another launcher)
+///   ferrulauncher --show --query TEXT   show with TEXT already typed (for testing)
+///   ferrulauncher --test --at X,Y --data-dir DIR
 ///       test mode, driven through `test_control` (see tools/drive.py): a separate
 ///       instance with its own data, no hotkeys, shown at screen pixel X,Y; it never
 ///       takes focus, never hides by itself, and ignores the real mouse and keyboard
@@ -62,9 +62,9 @@ fn main() -> eframe::Result {
     }
     let hotkeys_enabled = test_mode.is_none() && !args.iter().any(|a| a == "--no-hotkeys");
     let (instance_name, toggle_name) = if test_mode.is_some() {
-        (w!("Local\\Launcher.Test.SingleInstance"), w!("Local\\Launcher.Test.Toggle"))
+        (w!("Local\\FerruLauncher.Test.SingleInstance"), w!("Local\\FerruLauncher.Test.Toggle"))
     } else {
-        (w!("Local\\Launcher.SingleInstance"), w!("Local\\Launcher.Toggle"))
+        (w!("Local\\FerruLauncher.SingleInstance"), w!("Local\\FerruLauncher.Toggle"))
     };
 
     unsafe {
@@ -97,7 +97,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Launcher")
+            .with_title("FerruLauncher")
             .with_inner_size([ui::window_width(config.appearance.width), 120.0])
             .with_decorations(false)
             .with_transparent(true)
@@ -108,7 +108,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Launcher",
+        "FerruLauncher",
         options,
         Box::new(move |cc| Ok(Box::new(ui::LauncherApp::new(cc, config, show_on_start, first_query, test_mode)))),
     )

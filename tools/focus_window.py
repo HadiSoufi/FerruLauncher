@@ -4,7 +4,7 @@ Usage: focus_window.py Calculator"""
 import ctypes, ctypes.wintypes as wt, subprocess, sys
 
 user32 = ctypes.windll.user32
-out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq launcher.exe"], capture_output=True, text=True).stdout
+out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq ferrulauncher.exe"], capture_output=True, text=True).stdout
 launcher_pids = {int(l.split('","')[1]) for l in out.splitlines() if l.startswith('"')}
 pid = wt.DWORD(); user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
 if pid.value not in launcher_pids:

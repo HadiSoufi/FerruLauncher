@@ -1,4 +1,4 @@
-//! Settings and launch history, stored as files in %APPDATA%\Launcher.
+//! Settings and launch history, stored as files in %APPDATA%\FerruLauncher.
 
 use crate::{
     answers,
@@ -220,7 +220,7 @@ pub struct Config {
 
 static DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Keeps settings, pins and history in `dir` instead of %APPDATA%\Launcher (test mode).
+/// Keeps settings, pins and history in `dir` instead of %APPDATA%\FerruLauncher (test mode).
 /// Call before anything is loaded.
 pub fn use_data_dir(dir: PathBuf) {
     let _ = DATA_DIR_OVERRIDE.set(dir);
@@ -231,7 +231,7 @@ pub fn data_dir() -> PathBuf {
         return dir.clone();
     }
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| ".".into());
-    base.join("Launcher")
+    base.join("FerruLauncher")
 }
 
 pub fn config_path() -> PathBuf {

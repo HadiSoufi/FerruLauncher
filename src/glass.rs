@@ -173,10 +173,10 @@ unsafe extern "system" fn backdrop_window_procedure(hwnd: HWND, message: u32, wp
 fn create_backdrop_window() -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSW { lpfnWndProc: Some(backdrop_window_procedure), hInstance: instance.into(), lpszClassName: w!("LauncherGlass"), ..Default::default() };
+        let class = WNDCLASSW { lpfnWndProc: Some(backdrop_window_procedure), hInstance: instance.into(), lpszClassName: w!("FerruLauncherGlass"), ..Default::default() };
         RegisterClassW(&class);
         let ex_style: WINDOW_EX_STYLE = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = CreateWindowExW(ex_style, w!("LauncherGlass"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None)?;
+        let hwnd = CreateWindowExW(ex_style, w!("FerruLauncherGlass"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance.into()), None)?;
         window::set_attribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &BOOL(1));
         window::remove_dwm_border(hwnd);
         window::turn_off_animations(hwnd);

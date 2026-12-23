@@ -21,7 +21,7 @@ $callback = [Win+EnumProc]{
   param($h, $l)
   $procId = 0; [void][Win]::GetWindowThreadProcessId($h, [ref]$procId)
   $title = New-Object Text.StringBuilder 64; [void][Win]::GetWindowText($h, $title, 64)
-  if ($pids -contains $procId -and [Win]::IsWindowVisible($h) -and $title.ToString() -eq 'Launcher') {
+  if ($pids -contains $procId -and [Win]::IsWindowVisible($h) -and $title.ToString() -eq 'FerruLauncher') {
     $r = New-Object Win+RECT; [void][Win]::GetWindowRect($h, [ref]$r); $script:found = $r
   }
   $true

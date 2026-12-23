@@ -1,8 +1,8 @@
 # Installs the release build for everyday use:
-#   - copies launcher.exe and Everything3_x64.dll to %LOCALAPPDATA%\Programs\Launcher
-#   - adds it to the current user's startup programs (HKCU Run, value "Launcher"),
+#   - copies ferrulauncher.exe and Everything3_x64.dll to %LOCALAPPDATA%\Programs\FerruLauncher
+#   - adds it to the current user's startup programs (HKCU Run, value "FerruLauncher"),
 #     written the way the launcher's own "Launch on startup" setting writes it
-#   - sets start_with_windows = true in %APPDATA%\Launcher\config.toml so the
+#   - sets start_with_windows = true in %APPDATA%\FerruLauncher\config.toml so the
 #     setting shows as on
 #   - starts it (unless -NoStart)
 # It also prints any Flow Launcher startup entries, which it leaves alone.
@@ -16,32 +16,32 @@ param([switch]$NoStart)
 $ErrorActionPreference = 'Stop'
 
 $source = Join-Path $PSScriptRoot '..\target\release'
-$installFolder = Join-Path $env:LOCALAPPDATA 'Programs\Launcher'
-$exe = Join-Path $installFolder 'launcher.exe'
+$installFolder = Join-Path $env:LOCALAPPDATA 'Programs\FerruLauncher'
+$exe = Join-Path $installFolder 'ferrulauncher.exe'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$configPath = Join-Path $env:APPDATA 'Launcher\config.toml'
+$configPath = Join-Path $env:APPDATA 'FerruLauncher\config.toml'
 
-foreach ($file in 'launcher.exe', 'Everything3_x64.dll') {
+foreach ($file in 'ferrulauncher.exe', 'Everything3_x64.dll') {
     if (-not (Test-Path (Join-Path $source $file))) {
         Write-Host "Missing $file in $source. Build it first: cargo build --release"
         exit 1
     }
 }
 
-$running = @(Get-Process launcher -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+$running = @(Get-Process ferrulauncher -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
 if ($running.Count -gt 0) {
     Write-Host "The installed launcher is running (process $($running.Id -join ', ')). Close it in Task Manager, then run this again."
     exit 1
 }
 
 New-Item -ItemType Directory -Force $installFolder | Out-Null
-foreach ($file in 'launcher.exe', 'Everything3_x64.dll') {
+foreach ($file in 'ferrulauncher.exe', 'Everything3_x64.dll') {
     Copy-Item (Join-Path $source $file) $installFolder -Force
 }
 Write-Host "Copied to $installFolder"
 
-Set-ItemProperty -Path $runKey -Name 'Launcher' -Value "`"$exe`""
-Write-Host "Startup entry: $((Get-ItemProperty $runKey).Launcher)"
+Set-ItemProperty -Path $runKey -Name 'FerruLauncher' -Value "`"$exe`""
+Write-Host "Startup entry: $((Get-ItemProperty $runKey).FerruLauncher)"
 
 # config.toml is read by the toml crate, which needs UTF-8 without a byte order mark.
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -73,6 +73,6 @@ if ($flowRun -or $flowTasks.Count -gt 0 -or $flowShortcuts.Count -gt 0) {
 if (-not $NoStart) {
     Start-Process $exe
     Start-Sleep -Seconds 2
-    $started = @(Get-Process launcher -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+    $started = @(Get-Process ferrulauncher -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
     if ($started.Count -gt 0) { Write-Host "Started: process $($started.Id -join ', ')" } else { Write-Host 'It did not start.' }
 }

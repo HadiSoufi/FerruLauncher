@@ -256,7 +256,7 @@ pub fn reveal_in_explorer(target: &LaunchTarget) -> bool {
 /// Adds or removes this executable from the current user's Run key.
 pub fn set_start_with_windows(enabled: bool) {
     const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    const RUN_VALUE_NAME: PCWSTR = w!("Launcher");
+    const RUN_VALUE_NAME: PCWSTR = w!("FerruLauncher");
     unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_SET_VALUE, &mut key).is_err() {

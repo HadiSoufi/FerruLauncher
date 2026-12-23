@@ -1,5 +1,5 @@
 //! The API keys saved in the settings page, one per provider, kept in Windows Credential
-//! Manager as generic credentials named "Launcher/<provider> API key". In test mode they
+//! Manager as generic credentials named "FerruLauncher/<provider> API key". In test mode they
 //! are kept in memory only, so tests never read or change the real ones.
 
 use crate::{answers::Provider, signal::lock};
@@ -31,7 +31,7 @@ pub fn keep_in_memory_only(initial: Option<String>) {
 }
 
 fn credential_name(provider: Provider) -> String {
-    format!("Launcher/{} API key", provider.name())
+    format!("FerruLauncher/{} API key", provider.name())
 }
 
 pub fn read(provider: Provider) -> Option<String> {
@@ -105,7 +105,7 @@ mod tests {
     #[test]
     #[ignore]
     fn credential_round_trip() {
-        let name = "Launcher (test run)/Throwaway";
+        let name = "FerruLauncher (test run)/Throwaway";
         super::write_credential(name, "Test", "not-a-real-key").unwrap();
         assert_eq!(super::read_credential(name).as_deref(), Some("not-a-real-key"));
         super::delete_credential(name);

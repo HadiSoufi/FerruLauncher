@@ -2,7 +2,7 @@
 visible or hidden, title, position and size."""
 import ctypes, ctypes.wintypes as wt, subprocess, sys
 
-image = sys.argv[1] if len(sys.argv) > 1 else "launcher.exe"
+image = sys.argv[1] if len(sys.argv) > 1 else "ferrulauncher.exe"
 out = subprocess.run(["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {image}"], capture_output=True, text=True).stdout
 pids = {int(line.split('","')[1]) for line in out.splitlines() if line.startswith('"')}
 print(f"{image} processes: {sorted(pids) or 'none'}")
