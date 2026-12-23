@@ -18,7 +18,7 @@ use windows::{
                 BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CombineRgn, CreateCompatibleDC,
                 CreateDIBSection, CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
                 GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-                RGN_OR, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
+                RDW_INTERNALPAINT, RGN_OR, RedrawWindow, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
             },
         },
         System::{
@@ -27,6 +27,7 @@ use windows::{
         },
         UI::{
             Controls::MARGINS,
+            HiDpi::GetDpiForWindow,
             Input::{
                 RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
                 KeyboardAndMouse::{
@@ -37,9 +38,9 @@ use windows::{
             WindowsAndMessaging::{
                 BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
                 GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTNOWHERE, HTTRANSPARENT, HWND_TOPMOST,
-                IsWindowVisible, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
                 SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CHAR,
+                SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP, WM_CHAR,
                 WM_KEYDOWN, WM_KEYUP, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_STYLECHANGING,
                 WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
                 WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
@@ -183,6 +184,9 @@ const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
 /// Undocumented: asks DefWindowProc to draw the frame.
 const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
 
+/// Sent to the launcher window by `wake_unseen`.
+const WAKE_UNSEEN: u32 = WM_APP + 1;
+
 /// Set when a key reached the window while it was in front without keyboard focus.
 static KEY_WITHOUT_FOCUS: AtomicBool = AtomicBool::new(false);
 /// A key message's lparam bit for Alt held down (its "context code").
@@ -222,6 +226,13 @@ unsafe extern "system" fn frameless_filter(
         // Leaving the proposed window rectangle as it is makes it the client rectangle.
         WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
         WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => LRESULT(0),
+        WAKE_UNSEEN => {
+            set_visible_without_activating(hwnd, true);
+            unsafe {
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT);
+            }
+            LRESULT(0)
+        }
         // lparam -1 keeps DefWindowProc from repainting the frame; winit reads only wparam.
         WM_NCACTIVATE => pass_on(message, LPARAM(-1)),
         WM_NCHITTEST => {
@@ -287,8 +298,22 @@ pub fn screen_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
     (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
 }
 
+/// Physical pixels per point on the window's monitor.
+pub fn scale(hwnd: HWND) -> f32 {
+    unsafe { GetDpiForWindow(hwnd) as f32 / 96.0 }
+}
+
 pub fn is_visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() }
+}
+
+/// Runs the launcher's next frame at once although its window is hidden: eframe runs hidden
+/// windows only every 100 ms, so this makes the window visible first. Nothing appears on
+/// screen, since the window is clipped to nothing while the launcher is hidden.
+pub fn wake_unseen(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WAKE_UNSEEN, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// Shows or hides the window without making it the foreground window.
@@ -339,7 +364,7 @@ const BRIGHTNESS_CELL_PIXELS: usize = 40;
 
 /// Reads the screen behind the window from `from_top` pixels below its top edge,
 /// `height` pixels down (cut off at the bottom of its monitor). The launcher must be
-/// hidden, or it would read itself.
+/// hidden or clipped to nothing, or it would read itself.
 pub fn brightness_behind(hwnd: HWND, from_top: i32, height: i32) -> Option<BrightnessBehind> {
     const EVERY_NTH_PIXEL: usize = 4;
     let (left, window_top, width, _) = screen_rect(hwnd);

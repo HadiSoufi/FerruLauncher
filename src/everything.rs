@@ -1,7 +1,7 @@
 //! File search through Everything 1.5's SDK3 (Everything3_x64.dll, loaded from the
 //! executable's folder). `file_search` runs it on its worker thread.
 
-use crate::file_search::FileHit;
+use crate::{file_search::FileHit, step_times};
 use std::{ffi::c_void, path::PathBuf};
 use windows::core::HSTRING;
 
@@ -100,11 +100,55 @@ struct Connection {
     instance: String,
 }
 
-/// Most results read from each query: names starting with the text, the text anywhere
-/// in names (or paths, for text with a backslash), and every word anywhere in the path.
-const STARTS_WITH_LIMIT: usize = 200;
-const GENERAL_LIMIT: usize = 500;
-const IN_PATH_LIMIT: usize = 100;
+/// One of the queries a search is made of. Everything answers one at a time, whichever
+/// connection they come from, and finishes a query even when its connection is closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Query {
+    /// Names starting with the text.
+    StartsWith,
+    /// The text anywhere in names (or paths, for text with a backslash).
+    InName,
+    /// Like `InName`, among files opened before.
+    OpenedBefore,
+    /// Every word anywhere in the path; by far the slowest.
+    InPath,
+    /// The text as Everything's own search syntax.
+    Syntax,
+}
+
+impl Query {
+    /// Most results read.
+    pub fn limit(self) -> usize {
+        match self {
+            Query::StartsWith => 200,
+            Query::InName | Query::Syntax => 500,
+            Query::OpenedBefore | Query::InPath => 100,
+        }
+    }
+
+    fn text(self, typed: &str) -> String {
+        match self {
+            Query::StartsWith => format!("startwith:\"{typed}\""),
+            Query::InName | Query::Syntax => typed.to_string(),
+            Query::OpenedBefore => format!("runcount:>0 {typed}"),
+            Query::InPath => typed.split_whitespace().map(|word| format!("path:\"{word}\"")).collect::<Vec<_>>().join(" "),
+        }
+    }
+
+    /// Everything keeps files sorted by each single property, so only a sort by two makes
+    /// it sort every match: 0.6 s for a two-letter query, against 0.2 s.
+    fn sorts(self) -> &'static [u32] {
+        match self {
+            Query::StartsWith | Query::InName | Query::InPath => &[property::DATE_MODIFIED],
+            Query::OpenedBefore | Query::Syntax => &[property::RUN_COUNT, property::DATE_MODIFIED],
+        }
+    }
+}
+
+/// Whether the text is plain words, and not Everything's search syntax.
+pub fn is_plain_words(text: &str) -> bool {
+    !text.contains(SEARCH_SYNTAX_CHARS)
+}
 
 /// The SDK, and a connection to the instance last searched.
 pub struct Everything {
@@ -144,7 +188,7 @@ impl Everything {
     }
 
     /// Runs one Everything search. `None` means the connection failed mid-search.
-    fn run(&self, client: *mut c_void, text: &str, limit: usize) -> Option<Vec<FileHit>> {
+    fn run(&self, client: *mut c_void, text: &str, sorts: &[u32], limit: usize) -> Option<Vec<FileHit>> {
         let sdk = &self.sdk;
         unsafe {
             let state = (sdk.create_search_state)();
@@ -153,9 +197,9 @@ impl Everything {
             }
             let text = HSTRING::from(text);
             (sdk.set_search_text)(state, text.as_ptr());
-            // Most opened first, then most recently modified.
-            (sdk.add_search_sort)(state, property::RUN_COUNT, 0);
-            (sdk.add_search_sort)(state, property::DATE_MODIFIED, 0);
+            for &sort in sorts {
+                (sdk.add_search_sort)(state, sort, 0);
+            }
             // Requesting any property drops the defaults, so name and path are asked for too.
             for p in [property::NAME, property::FULL_PATH, property::RUN_COUNT] {
                 (sdk.add_property_request)(state, p);
@@ -190,33 +234,23 @@ impl Everything {
         }
     }
 
-    /// Files and folders matching `text` outside `excluded_paths`. Fails when the instance
-    /// is not running or the connection is lost.
-    pub fn search(&mut self, text: &str, excluded_paths: &[String], instance: &str) -> Result<Vec<FileHit>, String> {
+    /// The files and folders `query` finds for the typed `text` outside `excluded_paths`.
+    /// Fails when the instance is not running or the connection is lost.
+    pub fn search(&mut self, query: Query, text: &str, excluded_paths: &[String], instance: &str) -> Result<Vec<FileHit>, String> {
         let client = self.connect(instance)?;
-        let exclusions: String =
-            excluded_paths.iter().filter(|p| !p.trim().is_empty()).map(|p| format!(" !\"{}\"", p.trim())).collect();
-        let text = text.trim();
-        let plain_words = !text.contains(SEARCH_SYNTAX_CHARS);
-        let mut queries = vec![(format!("{text}{exclusions}"), GENERAL_LIMIT)];
-        if plain_words {
-            let in_path: Vec<String> = text.split_whitespace().map(|word| format!("path:\"{word}\"")).collect();
-            queries.insert(0, (format!("startwith:\"{text}\"{exclusions}"), STARTS_WITH_LIMIT));
-            queries.push((format!("{}{exclusions}", in_path.join(" ")), IN_PATH_LIMIT));
-        }
-        let mut hits = Vec::new();
-        for (query, limit) in queries {
-            match self.run(client, &query, limit) {
-                Some(found) => hits.extend(found),
-                None => {
-                    self.drop_connection();
-                    return Err("lost connection to Everything".into());
-                }
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        hits.retain(|h| !h.full_path.is_empty() && seen.insert(h.full_path.to_lowercase()));
-        Ok(hits)
+        let exclusions: String = excluded_paths.iter().map(|path| format!(" !\"{path}\"")).collect();
+        let found = self.run(client, &format!("{}{exclusions}", query.text(text)), query.sorts(), query.limit());
+        step_times::ended(match query {
+            Query::StartsWith => "names starting with it found",
+            Query::InName => "names holding it found",
+            Query::OpenedBefore => "opened files found",
+            Query::InPath => "paths found",
+            Query::Syntax => "syntax search done",
+        });
+        found.ok_or_else(|| {
+            self.drop_connection();
+            "lost connection to Everything".into()
+        })
     }
 
     /// Adds one to the file's run count in Everything, which the search sorts by.
@@ -224,5 +258,24 @@ impl Everything {
         if let Ok(client) = self.connect(instance) {
             unsafe { (self.sdk.inc_run_count)(client, HSTRING::from(path).as_ptr()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queries_in_everything_syntax() {
+        assert_eq!(Query::StartsWith.text("my note"), "startwith:\"my note\"");
+        assert_eq!(Query::InName.text("my note"), "my note");
+        assert_eq!(Query::OpenedBefore.text("my note"), "runcount:>0 my note");
+        assert_eq!(Query::InPath.text("my note"), "path:\"my\" path:\"note\"");
+    }
+
+    #[test]
+    fn plain_words_and_search_syntax() {
+        assert!(is_plain_words("my note") && is_plain_words("projects\\la"));
+        assert!(!is_plain_words("ext:txt") && !is_plain_words("*.rs"));
     }
 }

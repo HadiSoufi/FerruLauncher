@@ -15,6 +15,7 @@ mod shell;
 mod shortcut;
 mod signal;
 mod steam;
+mod step_times;
 mod test_control;
 mod ui;
 mod window;
@@ -55,6 +56,7 @@ fn main() -> eframe::Result {
             .unwrap_or((100, 100)),
     });
     if test_mode.is_some() {
+        step_times::start();
         api_key::keep_in_memory_only(std::env::var("LAUNCHER_TEST_API_KEY").ok().filter(|key| !key.is_empty()));
         let dir = value_of("--data-dir").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("launcher-test"));
         let _ = std::fs::create_dir_all(&dir);

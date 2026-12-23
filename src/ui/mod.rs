@@ -25,6 +25,7 @@ use crate::{
     shortcut::RecordingOutcome,
     dismiss, event_log,
     signal::{self, HideReason},
+    step_times,
     test_control::TestControl,
     window,
 };
@@ -271,8 +272,8 @@ impl LauncherApp {
         test_mode: Option<TestMode>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
-        signal::set_ui_context(ctx.clone());
         let hwnd = window::hwnd_from(cc);
+        signal::set_ui(ctx.clone(), hwnd);
         let mut glass = None;
         if let Some(hwnd) = hwnd {
             window::make_launcher_window(hwnd, test_mode.is_some());
@@ -355,6 +356,7 @@ impl LauncherApp {
             config,
         };
         app.reload_apps(&ctx);
+        step_times::ended("launcher ready");
         if show_on_start {
             signal::request_toggle(signal::ToggleSource::StartedWithShow);
         }
@@ -382,6 +384,7 @@ impl LauncherApp {
     }
 
     fn show(&mut self, ctx: &egui::Context, trigger: &str) {
+        step_times::ended("showing began");
         event_log::write(format_args!(
             "shown by {trigger}; {} was in front",
             event_log::describe_window(window::foreground_window())
@@ -412,10 +415,13 @@ impl LauncherApp {
             let tallest = search_view::tallest_height(self.config.search.rows_shown);
             let (from_top, height) = if self.answers_above_search() { (0.0, room + tallest) } else { (room, tallest + self.answer_room()) };
             let pixels = |points: f32| (points * ctx.pixels_per_point()).ceil() as i32;
+            step_times::ended("window placed");
             self.brightness_behind = window::brightness_behind(hwnd, pixels(from_top), pixels(height));
+            step_times::ended("screen behind read");
         }
         self.refresh_palette(ctx);
         self.set_window_visible(ctx, true);
+        step_times::ended("window shown");
         let now = Instant::now();
         self.focus = self.test_mode.is_none().then_some(FocusAttempts { shown_at: now, last: now, count: 0, tried_with_alt: false });
         // A request left from before this showing is stale.
@@ -457,6 +463,14 @@ impl LauncherApp {
             None => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible)),
         }
         self.visible = visible;
+    }
+
+    /// Hides the window again when `window::wake_unseen` woke the launcher and nothing
+    /// showed it.
+    fn hide_if_woken_for_nothing(&self) {
+        if let Some(hwnd) = self.hwnd.filter(|&hwnd| !self.visible && window::is_visible(hwnd)) {
+            window::set_visible_without_activating(hwnd, false);
+        }
     }
 
     /// Clips the window, and the glass window under it, to `clip`; clicks outside it reach
@@ -539,11 +553,15 @@ impl LauncherApp {
 
     fn receive_background_work(&mut self, ctx: &egui::Context) {
         if let Some(apps) = self.apps_incoming.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.apps = apps;
+            step_times::ended("app list loaded");
             self.apps_loaded_at = Some(Instant::now());
             self.apps_incoming = None;
-            self.search.search_again();
-            self.pin_search.search_again();
+            // Searching again would move the highlight back to the first result.
+            if apps != self.apps {
+                self.apps = apps;
+                self.search.search_again();
+                self.pin_search.search_again();
+            }
         }
         for outcome in self.file_search.outcomes.try_iter() {
             if let SearchOutcome::Hits { everything_problem, .. } = &outcome {
@@ -554,7 +572,7 @@ impl LauncherApp {
                 search.take_files(outcome, &sources);
             }
         }
-        self.icons.receive(ctx);
+        self.icons.start_frame(ctx);
         for update in self.answers.updates.try_iter() {
             match update {
                 // A chat opened while the card's answer is arriving shares its request.
@@ -934,6 +952,7 @@ impl eframe::App for LauncherApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        step_times::ended("frame began");
         self.frame_number += 1;
         self.send_settled_reply(ctx);
         if let Some(source) = signal::take_toggle_request() {
@@ -945,6 +964,7 @@ impl eframe::App for LauncherApp {
                 "a key arrived while the window was in front without keyboard focus; passed on as a plain key, focus given"
             ));
         }
+        self.hide_if_woken_for_nothing();
         self.receive_background_work(ctx);
         self.receive_recorded_shortcut(ctx);
         if self.search.needs_search() {
@@ -958,6 +978,7 @@ impl eframe::App for LauncherApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
+        step_times::ended("frame drawn");
         if self.pending_reply.is_some() {
             self.note_whether_settled(&ui.ctx().clone());
         }
@@ -973,6 +994,12 @@ impl LauncherApp {
         let ctx = ui.ctx().clone();
         motion::start_frame(&ctx);
         if !self.visible {
+            return;
+        }
+        // Shown on a monitor of another scale, which egui knows from the next frame on.
+        let scale_for_egui = ctx.native_pixels_per_point().unwrap_or(1.0);
+        if self.hwnd.is_some_and(|hwnd| (window::scale(hwnd) - scale_for_egui).abs() > 0.01) {
+            ctx.request_repaint();
             return;
         }
         self.take_focus_after_showing(&ctx);

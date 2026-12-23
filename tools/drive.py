@@ -13,7 +13,7 @@ Steps (one quoted argument each):
   any control command   show | hide | query TEXT | type TEXT | key CHORD |
                         click X Y | right-click X Y | press X Y | release X Y | move X Y |
                         scroll X Y DOWN | state | click-target X Y |
-                        record-shortcut SHORTCUT|cancel
+                        record-shortcut SHORTCUT|cancel | type-every MS TEXT | step-times
                         (see src/test_control.rs)
   capture NAME          save the window's screen area (plus a margin) as OUT/NAME.png
   inspect               print the content window's region and extended styles
@@ -127,6 +127,7 @@ WINDOW_MESSAGES = {
     "WM_NCUAHDRAWCAPTION": 0x00AE, "WM_NCUAHDRAWFRAME": 0x00AF, "WM_NCMOUSEMOVE": 0x00A0,
     "WM_NCMOUSELEAVE": 0x02A2, "WM_SETCURSOR": 0x0020, "WM_MOUSEMOVE": 0x0200,
     "WM_ACTIVATE": 0x0006, "WM_SYSCOMMAND": 0x0112,
+    "WAKE_UNSEEN": 0x8001,  # the launcher's own (src/window.rs)
 }
 
 
@@ -198,6 +199,51 @@ def sample_places(state):
     return places
 
 
+# ---------- the test copy ----------
+
+def default_position():
+    """Bottom-right of the primary monitor, as the window's top-left corner."""
+    work = wt.RECT(); user32.SystemParametersInfoW(0x30, 0, ctypes.byref(work), 0)  # SPI_GETWORKAREA
+    return work.right - WINDOW_WIDTH - MARGIN - 20, work.bottom - TALLEST_WINDOW - MARGIN
+
+
+class TestCopy:
+    """A running test copy with a fresh data folder, and the connection that drives it."""
+
+    def __init__(self, exe, config, at):
+        data_dir = os.path.join(os.environ["TEMP"], "launcher-test", "data")
+        shutil.rmtree(data_dir, ignore_errors=True)
+        os.makedirs(data_dir)
+        with open(os.path.join(data_dir, "config.toml"), "w", encoding="utf-8") as f:
+            f.write(config)
+        self.process = subprocess.Popen([exe, "--test", "--at", f"{at[0]},{at[1]}", "--data-dir", data_dir])
+        try:
+            port_file = os.path.join(data_dir, "control-port")
+            deadline = time.time() + 15
+            while not (os.path.exists(port_file) and os.path.getsize(port_file)) and time.time() < deadline:
+                time.sleep(0.02)
+            self.connection = socket.create_connection(("127.0.0.1", int(open(port_file).read())), timeout=30)
+        except BaseException:
+            self.process.terminate()
+            raise
+        self.replies = self.connection.makefile("r", encoding="utf-8")
+
+    def send(self, command):
+        self.connection.sendall((command + "\n").encode("utf-8"))
+
+    def reply(self):
+        return self.replies.readline().strip()
+
+    def ask(self, command):
+        self.send(command)
+        return self.reply()
+
+    def close(self):
+        self.connection.close()
+        self.process.terminate()
+        self.process.wait()
+
+
 # ---------- main ----------
 
 def main():
@@ -212,43 +258,29 @@ def main():
     parser.add_argument("steps", nargs="+")
     options = parser.parse_args()
 
-    if options.at:
-        at = tuple(int(v) for v in options.at.split(","))
-    else:
-        work = wt.RECT(); user32.SystemParametersInfoW(0x30, 0, ctypes.byref(work), 0)  # SPI_GETWORKAREA
-        at = (work.right - WINDOW_WIDTH - MARGIN - 20, work.bottom - TALLEST_WINDOW - MARGIN)
+    at = tuple(int(v) for v in options.at.split(",")) if options.at else default_position()
     os.makedirs(options.out, exist_ok=True)
-    data_dir = os.path.join(os.environ["TEMP"], "launcher-test", "data")
-    shutil.rmtree(data_dir, ignore_errors=True)
-    os.makedirs(data_dir)
-    with open(os.path.join(data_dir, "config.toml"), "w", encoding="utf-8") as f:
-        f.write(open(options.config, encoding="utf-8").read() if options.config else DEFAULT_CONFIG)
+    config = open(options.config, encoding="utf-8").read() if options.config else DEFAULT_CONFIG
 
-    started = []
+    background = launcher = None
     try:
         if options.background != "desktop":
-            started.append(subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--checker-window",
-                                             str(at[0] - MARGIN), str(at[1] - MARGIN), str(WINDOW_WIDTH + 2 * MARGIN), str(TALLEST_WINDOW + 2 * MARGIN),
-                                             options.background]))
+            background = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--checker-window",
+                                           str(at[0] - MARGIN), str(at[1] - MARGIN), str(WINDOW_WIDTH + 2 * MARGIN), str(TALLEST_WINDOW + 2 * MARGIN),
+                                           options.background])
             time.sleep(1.0)
-        launcher = subprocess.Popen([options.exe, "--test", "--at", f"{at[0]},{at[1]}", "--data-dir", data_dir])
-        started.append(launcher)
-        port_file = os.path.join(data_dir, "control-port")
-        deadline = time.time() + 15
-        while not os.path.exists(port_file) and time.time() < deadline:
-            time.sleep(0.1)
-        connection = socket.create_connection(("127.0.0.1", int(open(port_file).read())), timeout=30)
-        replies = connection.makefile("r", encoding="utf-8")
+        launcher = TestCopy(options.exe, config, at)
+        pid = launcher.process.pid
         state = None
         for step in options.steps:
             word, _, rest = step.partition(" ")
             if word == "inspect":
-                inspect(launcher.pid)
+                inspect(pid)
                 continue
             if word == "watch":
-                connection.sendall((rest + "\n").encode("utf-8"))
+                launcher.send(rest)
                 watch(at, options.out)
-                reply = replies.readline().strip()
+                reply = launcher.reply()
                 print(f"> {rest}\n  {reply}")
                 if reply.startswith("ok"):
                     state = parse_state(reply)
@@ -258,15 +290,15 @@ def main():
                 name, _, seconds = name.partition("@")
                 if state is None:
                     print(f"{step}: needs a control command first"); continue
-                connection.sendall((command + "\n").encode("utf-8"))
+                launcher.send(command)
                 film(at, state, options.out, name, float(seconds or 0.6))
-                reply = replies.readline().strip()
+                reply = launcher.reply()
                 print(f"> {command}\n  {reply}")
                 if reply.startswith("ok") and "window=" in reply:
                     state = parse_state(reply)
                 continue
             if word == "send-message":
-                print(f"> {step}\n  {send_message(launcher.pid, rest)}")
+                print(f"> {step}\n  {send_message(pid, rest)}")
                 continue
             if word in ("capture", "layers"):
                 if state is None:
@@ -274,17 +306,17 @@ def main():
                 if word == "capture":
                     capture(state, os.path.join(options.out, rest + ".png"))
                 else:
-                    layers(state, launcher.pid, options.out, rest)
+                    layers(state, pid, options.out, rest)
                 continue
-            connection.sendall((step + "\n").encode("utf-8"))
-            reply = replies.readline().strip()
+            reply = launcher.ask(step)
             print(f"> {step}\n  {reply}")
             if reply.startswith("ok") and "window=" in reply:
                 state = parse_state(reply)
-        connection.close()
     finally:
-        for process in reversed(started):
-            process.terminate()
+        if launcher:
+            launcher.close()
+        if background:
+            background.terminate()
     print(f"captures in {options.out}")
 
 

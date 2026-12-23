@@ -5,7 +5,10 @@
 //! launcher has settled (files searched, icons loaded, window resized) and that frame is
 //! on screen: `ok` or `error: ...`, then `key=value` fields describing the state.
 
-use crate::shortcut::{RecordingOutcome, Shortcut};
+use crate::{
+    shortcut::{RecordingOutcome, Shortcut},
+    signal, step_times,
+};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -59,14 +62,21 @@ fn serve(stream: TcpStream, commands: &Sender<Command>, replies: &Receiver<Strin
     let Ok(mut writer) = stream.try_clone() else { return };
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
+        let line = match type_all_but_last_letter(line.trim(), commands, wake) {
+            Some(last_letter) => last_letter,
+            None => line,
+        };
         let reply = match parse(line.trim()) {
+            _ if line.trim() == "step-times" => format!("ok {}", step_times::report()),
             Ok(command) => {
+                step_times::start();
+                let shows = matches!(command, Command::Show);
                 // Drop replies left over from a timed-out command.
                 while replies.try_recv().is_ok() {}
                 if commands.send(command).is_err() {
                     return;
                 }
-                wake();
+                if shows { signal::wake_ui_to_show() } else { wake() }
                 replies.recv_timeout(SETTLE_TIMEOUT).unwrap_or_else(|_| "error: did not settle in time".into())
             }
             Err(message) => format!("error: {message}"),
@@ -75,6 +85,21 @@ fn serve(stream: TcpStream, commands: &Sender<Command>, replies: &Receiver<Strin
             return;
         }
     }
+}
+
+/// `type-every MS TEXT` types TEXT a letter every MS milliseconds, as a person would:
+/// without waiting for each letter's results. Returns the command for the last letter,
+/// whose results are the ones timed and replied with.
+fn type_all_but_last_letter(line: &str, commands: &Sender<Command>, wake: &impl Fn()) -> Option<String> {
+    let (interval, text) = line.strip_prefix("type-every ")?.split_once(' ')?;
+    let interval = Duration::from_millis(interval.parse().ok()?);
+    let (last_at, last) = text.char_indices().next_back()?;
+    for letter in text[..last_at].chars() {
+        commands.send(Command::Input(vec![Event::Text(letter.to_string())])).ok()?;
+        wake();
+        std::thread::sleep(interval);
+    }
+    Some(format!("type {last}"))
 }
 
 fn parse(line: &str) -> Result<Command, String> {

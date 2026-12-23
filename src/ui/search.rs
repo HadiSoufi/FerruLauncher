@@ -6,6 +6,7 @@ use crate::{
     file_search::{FileHit, FileSearch, FileSource, SearchOutcome},
     ranking::{self, Query, ResultKind},
     shell::InstalledApp,
+    step_times,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -83,7 +84,8 @@ impl Search {
     }
 
     /// Asks for files when the text is long enough, and ranks what is known now. The files
-    /// found for the previous text stay until new ones arrive, scored against the new text.
+    /// found for the previous text stay until the last new ones arrive, scored against the
+    /// new text.
     pub fn start(&mut self, file_search: &mut FileSearch, settings: &config::Search, sources: &Sources) {
         self.searched_for = Some(self.text.clone());
         self.selected = 0;
@@ -98,6 +100,7 @@ impl Search {
             self.file_status = FileSearchStatus::Off;
         }
         self.rank(sources);
+        step_times::ended("apps ranked");
     }
 
     pub fn answered_by(&self, outcome: &SearchOutcome) -> bool {
@@ -106,10 +109,15 @@ impl Search {
 
     pub fn take_files(&mut self, outcome: SearchOutcome, sources: &Sources) {
         match outcome {
-            SearchOutcome::Hits { hits, source, .. } => {
-                self.file_hits = hits;
+            SearchOutcome::Hits { hits, source, more_to_come, .. } => {
+                let earlier = std::mem::replace(&mut self.file_hits, hits);
+                if more_to_come {
+                    let found: HashSet<&str> = self.file_hits.iter().map(|hit| hit.full_path.as_str()).collect();
+                    let kept: Vec<FileHit> = earlier.into_iter().filter(|hit| !found.contains(hit.full_path.as_str())).collect();
+                    self.file_hits.extend(kept);
+                }
                 self.files_from = Some(source);
-                self.file_status = FileSearchStatus::Done;
+                self.file_status = if more_to_come { FileSearchStatus::Searching } else { FileSearchStatus::Done };
             }
             SearchOutcome::Unavailable { reason, .. } => {
                 self.file_hits.clear();
@@ -118,6 +126,7 @@ impl Search {
             }
         }
         self.rank(sources);
+        step_times::ended("files ranked");
     }
 
     fn rank(&mut self, sources: &Sources) {
@@ -237,4 +246,33 @@ pub fn location(target: &LaunchTarget, apps: &[InstalledApp]) -> String {
 
 fn parent_folder(path: &str) -> &str {
     path.rsplit_once('\\').map_or("", |(folder, _)| folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(names: &[&str], more_to_come: bool) -> SearchOutcome {
+        let hits = names
+            .iter()
+            .map(|name| FileHit { name: name.to_string(), full_path: format!("C:\\files\\{name}"), is_folder: false, opened_count: 0 })
+            .collect();
+        SearchOutcome::Hits { id: 1, hits, source: FileSource::Everything, more_to_come, everything_problem: None }
+    }
+
+    #[test]
+    fn earlier_files_stay_until_the_last_ones_arrive() {
+        let history = LaunchHistory::default();
+        let sources = Sources { apps: &[], history: &history, pins: &[] };
+        let titles = |search: &Search| -> Vec<String> { search.results.iter().map(|r| r.title.clone()).collect() };
+        let mut search = Search { text: "note".into(), ..Default::default() };
+        search.take_files(found(&["my note.txt", "gone note.txt"], false), &sources);
+        search.take_files(found(&["notes.txt"], true), &sources);
+        assert!(search.waiting_for_files());
+        assert_eq!(titles(&search).len(), 3);
+        assert_eq!(titles(&search)[0], "notes.txt");
+        search.take_files(found(&["notes.txt", "my note.txt"], false), &sources);
+        assert!(!search.waiting_for_files());
+        assert_eq!(titles(&search), ["notes.txt", "my note.txt"]);
+    }
 }

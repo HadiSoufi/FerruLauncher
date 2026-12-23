@@ -2,17 +2,20 @@
 //! hotkey thread, the dismiss thread and the second-instance listener and picked up by
 //! the UI in `App::logic`, and the message queues of the hotkey and dismiss threads.
 
+use crate::window;
 use std::sync::{
     Mutex, MutexGuard, OnceLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicIsize, AtomicU32, Ordering},
 };
 use windows::Win32::{
-    Foundation::{LPARAM, WPARAM},
+    Foundation::{HWND, LPARAM, WPARAM},
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::PostThreadMessageW,
 };
 
 static UI_CONTEXT: OnceLock<eframe::egui::Context> = OnceLock::new();
+/// The launcher window's raw handle; 0 until it exists.
+static LAUNCHER_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TOGGLE_REQUESTED: Mailbox<ToggleSource> = Mailbox::new();
 static HIDE_REQUESTED: Mailbox<HideReason> = Mailbox::new();
 
@@ -59,8 +62,12 @@ impl<T> Mailbox<T> {
 
     /// Leaves `value` and wakes the UI.
     pub fn send(&self, value: T) {
-        *lock(&self.0) = Some(value);
+        self.leave(value);
         wake_ui();
+    }
+
+    fn leave(&self, value: T) {
+        *lock(&self.0) = Some(value);
     }
 
     pub fn take(&self) -> Option<T> {
@@ -96,8 +103,9 @@ impl MessageThread {
 }
 
 /// Called once the UI exists, so requests can wake it.
-pub fn set_ui_context(ctx: eframe::egui::Context) {
+pub fn set_ui(ctx: eframe::egui::Context, launcher_window: Option<HWND>) {
     let _ = UI_CONTEXT.set(ctx);
+    LAUNCHER_WINDOW.store(launcher_window.map_or(0, |hwnd| hwnd.0 as isize), Ordering::SeqCst);
 }
 
 pub fn wake_ui() {
@@ -106,9 +114,20 @@ pub fn wake_ui() {
     }
 }
 
+/// Wakes the UI to show the launcher, without the wait `wake_ui` has while it is hidden.
+pub fn wake_ui_to_show() {
+    let hwnd = HWND(LAUNCHER_WINDOW.load(Ordering::SeqCst) as *mut _);
+    if hwnd.0.is_null() || window::is_visible(hwnd) {
+        wake_ui();
+    } else {
+        window::wake_unseen(hwnd);
+    }
+}
+
 /// Asks the UI to show the launcher if hidden, or hide it if shown.
 pub fn request_toggle(source: ToggleSource) {
-    TOGGLE_REQUESTED.send(source);
+    TOGGLE_REQUESTED.leave(source);
+    wake_ui_to_show();
 }
 
 pub fn take_toggle_request() -> Option<ToggleSource> {

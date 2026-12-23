@@ -32,7 +32,7 @@ use windows::{
 };
 
 /// An app to list: an entry of the Applications folder, or a Steam game.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct InstalledApp {
     pub name: String,
     pub target: LaunchTarget,

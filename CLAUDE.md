@@ -22,16 +22,20 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   recorder. Configs from before it (`tap_windows_key`, `alt_space`) load as Win.
 - `src/file_search.rs`: file search on a worker thread, through Everything when the
   Everything setting is on and it answers, and through Windows Search otherwise (the
-  reason Everything was skipped shows under the setting). Only the newest search runs;
-  `FileSearch::search` hands out the id its outcome carries.
-  `src/everything.rs`: Everything SDK3 through `Everything3_x64.dll` (names starting with
-  the query, the query anywhere, and every word anywhere in the path).
+  reason Everything was skipped shows under the setting). `FileSearch::search` hands out
+  the id its outcomes carry. A search through Everything is several queries, quickest
+  first, and what each finds is sent on at once (`more_to_come`); a newer search ends it
+  between queries. The results keep the previous text's files until the last outcome.
+  `src/everything.rs`: Everything SDK3 through `Everything3_x64.dll`: names starting with
+  the query, the query anywhere in names, then either files opened before (when there were
+  more names than are read) or, once typing pauses, every word anywhere in the path.
   `src/windows_search.rs`: the Windows Search index (SystemIndex) through OLE DB, on a
   thread of its own: words matched as word starts in names (CONTAINS), separately in
   folder paths, and a typed path ("D:\Projects\la") searched inside that folder.
 - `src/shell.rs`, `src/icons.rs`: the Applications folder (`shell:AppsFolder`), icons,
-  launching. An app's location, shown under its name, is its shortcut's target
-  (System.Link.TargetParsingPath) or a Store app's package folder
+  launching. Three threads fetch the icons the last frame lacked, top row first; one no
+  longer drawn is not fetched. An app's location, shown under its name, is its
+  shortcut's target (System.Link.TargetParsingPath) or a Store app's package folder
   (System.AppUserModel.PackageInstallPath); every app here has one of the two.
 - `src/steam.rs`: installed Steam games from `libraryfolders.vdf` and the
   `appmanifest_<id>.acf` files; launched with `steam://rungameid/<id>`. Listed only while
@@ -57,6 +61,8 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   in front for a second after showing and after hiding, and a system key passed on
   without focus. Read it when the launcher misbehaves.
 - `src/test_control.rs`: test mode's control channel (see Running and testing).
+  `src/step_times.rs`: when each named step ended since the last test command, for
+  `tools/bench.py`.
 - `src/ui/widgets.rs`: controls the views share (the page and its header, buttons, the
   toggle, the segmented pill, the slider, the highlight with its accent bar, frameless
   fields). `src/ui/test_mode.rs`: test mode's commands, settling and state.
@@ -114,6 +120,20 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
 
 ## Facts
 
+- eframe runs a hidden window's frames only every 100 ms, so a tap waited that long before
+  the launcher showed (median of 234 taps: 101 ms). `window::wake_unseen` first makes the
+  window visible while it is still clipped to nothing, and eframe runs it at once.
+- Everything answers one query at a time, whichever connection it comes from, and finishes
+  a query even after its connection is shut down: a name query sent during a path query
+  waited 1.3 s for it. With millions of files indexed, a name query takes 25 to 100 ms and
+  a path query 0.25 s, or up to 4 s for two letters sorted by run count and then date.
+  Everything keeps files sorted by single properties only; two sorts make it sort every
+  match. It answers a repeated query from memory in 1 ms, so time each query once.
+- The Shell takes about 40 ms to make an app's 256 px icon the first time in a process, and
+  4 ms after that; scaling it here takes 0.5 ms.
+- Memory settles near 150 MB: the graphics driver takes 20 MB at the first showing, and it
+  grows by about 40 MB more over the first hundred icons. It does not grow with
+  repeated searches or showings.
 - `vendor/everything-sdk3/Everything3_x64.dll` was copied from the
   EverythingCmdPal3 extension package. It should be replaced by the DLL from the
   official SDK at voidtools.com. `build.rs` copies it next to the exe. The SDK is under
@@ -260,6 +280,11 @@ Everything (voidtools) file results. Rust, eframe/egui 0.38 on the glow backend,
   `film NAME[@SECONDS] COMMAND` (captures the window's area as fast as possible for 0.6
   seconds while a command takes effect, every frame saved, for animations). Captures go to
   `%TEMP%\launcher-test\captures`. The script closes only what it started.
+- `python tools/bench.py [--rounds N] [EXE ...]` times a release build in test mode:
+  starting, opening, typing, scrolling, idle processor use and memory, as medians. Give it
+  two executables to compare them (each with Everything3_x64.dll beside it). `type-every MS
+  TEXT` types as a person would, without waiting for each letter's results, and
+  `step-times` prints when each step of the last command ended.
 - Answers in test mode: `tools/api_stand_in.py PORT LOG` is a local stand-in for the
   Messages API and OpenAI-compatible chat completions that streams replies in each API's
   format, fails on request ("fail-auth", "fail-credit", "fail-busy", and for chat

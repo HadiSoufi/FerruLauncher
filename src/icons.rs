@@ -1,13 +1,16 @@
-//! Item icons, extracted from the Shell on a background thread from each icon's largest
+//! Item icons, extracted from the Shell on background threads from each icon's largest
 //! image and kept as textures, each scaled to the pixel width it is drawn at, so one
 //! texture pixel lands on one screen pixel.
 
-use crate::{config::LaunchTarget, shell};
+use crate::{config::LaunchTarget, shell, signal::lock, step_times};
 use eframe::egui::{self, ColorImage, Pos2, Rect, TextureHandle, TextureId, TextureOptions, pos2, vec2};
 use std::{
     cell::RefCell,
-    collections::HashMap,
-    sync::mpsc::{self, Receiver, Sender},
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{self, Receiver},
+    },
 };
 
 /// Where an icon `points` wide centred on `center` is drawn: its square moved onto whole
@@ -93,43 +96,80 @@ fn resample_axis(pixels: &[[f32; 4]], width: usize, height: usize, to: usize, ho
 /// An item's icon at one pixel width.
 type IconKey = (LaunchTarget, u32);
 
+/// Fetching an icon takes the Shell about 40 ms the first time. Three threads fetch them
+/// nearly three times as fast as one; a fourth gains nothing.
+const FETCHING_THREADS: usize = 3;
+
 enum IconState {
-    Loading,
     Ready(TextureHandle),
     /// The Shell had no icon for this item.
     Missing,
 }
 
+/// The icons to fetch, shared with the fetching threads.
+#[derive(Default)]
+struct Queue {
+    /// The icons the last frame lacked, in the order it drew them.
+    wanted: VecDeque<IconKey>,
+    /// Being fetched, or fetched and not yet turned into a texture.
+    fetching: HashSet<IconKey>,
+}
+
+#[derive(Default)]
+struct SharedQueue {
+    queue: Mutex<Queue>,
+    icon_wanted: Condvar,
+}
+
+impl SharedQueue {
+    /// Waits for an icon to fetch.
+    fn take(&self) -> IconKey {
+        let mut queue = self.icon_wanted.wait_while(lock(&self.queue), |queue| queue.wanted.is_empty()).unwrap_or_else(|e| e.into_inner());
+        let key = queue.wanted.pop_front().expect("an icon is wanted");
+        queue.fetching.insert(key.clone());
+        key
+    }
+}
+
 pub struct IconCache {
     icons: RefCell<HashMap<IconKey, IconState>>,
-    requests: Sender<IconKey>,
-    loaded: Receiver<(IconKey, Option<shell::IconPixels>)>,
+    shared: Arc<SharedQueue>,
+    fetched: Receiver<(IconKey, Option<shell::IconPixels>)>,
 }
 
 impl IconCache {
-    /// Starts the icon thread. `on_loaded` runs after each icon is ready, to wake the UI.
-    pub fn spawn(on_loaded: impl Fn() + Send + 'static) -> Self {
-        let (request_tx, request_rx) = mpsc::channel::<IconKey>();
-        let (loaded_tx, loaded_rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("icons".into())
-            .spawn(move || {
-                shell::init_com_for_this_thread();
-                while let Ok((target, width)) = request_rx.recv() {
-                    let pixels = shell::load_largest_icon(&target).map(|image| resample(&image, width as usize));
-                    if loaded_tx.send(((target, width), pixels)).is_err() {
-                        break;
+    /// Starts the fetching threads. `on_fetched` runs after each icon is ready, to wake
+    /// the UI.
+    pub fn spawn(on_fetched: impl Fn() + Clone + Send + 'static) -> Self {
+        let shared = Arc::new(SharedQueue::default());
+        let (fetched_tx, fetched) = mpsc::channel();
+        for _ in 0..FETCHING_THREADS {
+            let (shared, fetched_tx, on_fetched) = (shared.clone(), fetched_tx.clone(), on_fetched.clone());
+            std::thread::Builder::new()
+                .name("icons".into())
+                .spawn(move || {
+                    shell::init_com_for_this_thread();
+                    loop {
+                        let (target, width) = shared.take();
+                        let pixels = shell::load_largest_icon(&target).map(|image| resample(&image, width as usize));
+                        step_times::ended("icon loaded");
+                        if fetched_tx.send(((target, width), pixels)).is_err() {
+                            break;
+                        }
+                        on_fetched();
                     }
-                    on_loaded();
-                }
-            })
-            .expect("spawn icon thread");
-        Self { icons: RefCell::default(), requests: request_tx, loaded: loaded_rx }
+                })
+                .expect("spawn icon thread");
+        }
+        Self { icons: RefCell::default(), shared, fetched }
     }
 
-    /// Turns icons finished on the icon thread into textures.
-    pub fn receive(&self, ctx: &egui::Context) {
-        for (key, pixels) in self.loaded.try_iter() {
+    /// Call before each frame: turns the fetched icons into textures, and forgets which
+    /// icons the last frame wanted, so those no longer drawn are not fetched.
+    pub fn start_frame(&self, ctx: &egui::Context) {
+        let mut queue = lock(&self.shared.queue);
+        queue.wanted.clear();
+        for (key, pixels) in self.fetched.try_iter() {
             let state = match pixels {
                 Some(p) => {
                     let image = ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.rgba);
@@ -138,27 +178,30 @@ impl IconCache {
                 }
                 None => IconState::Missing,
             };
+            queue.fetching.remove(&key);
             self.icons.borrow_mut().insert(key, state);
         }
     }
 
-    /// Some icon has been asked for and has not arrived yet.
+    /// Some icon the last frame drew has not arrived yet.
     pub fn loading(&self) -> bool {
-        self.icons.borrow().values().any(|state| matches!(state, IconState::Loading))
+        let queue = lock(&self.shared.queue);
+        !queue.wanted.is_empty() || !queue.fetching.is_empty()
     }
 
-    /// The item's icon at this pixel width if it is loaded; otherwise asks the icon thread
-    /// for it.
+    /// The item's icon at this pixel width if it is loaded; otherwise asks for it.
     pub fn get(&self, target: &LaunchTarget, pixel_width: u32) -> Option<TextureId> {
         let key = (target.clone(), pixel_width);
-        if let Some(state) = self.icons.borrow().get(&key) {
-            return match state {
-                IconState::Ready(texture) => Some(texture.id()),
-                IconState::Loading | IconState::Missing => None,
-            };
+        match self.icons.borrow().get(&key) {
+            Some(IconState::Ready(texture)) => return Some(texture.id()),
+            Some(IconState::Missing) => return None,
+            None => {}
         }
-        self.icons.borrow_mut().insert(key.clone(), IconState::Loading);
-        let _ = self.requests.send(key);
+        let mut queue = lock(&self.shared.queue);
+        if !queue.fetching.contains(&key) && !queue.wanted.contains(&key) {
+            queue.wanted.push_back(key);
+            self.shared.icon_wanted.notify_one();
+        }
         None
     }
 }
