@@ -1,8 +1,9 @@
 //! Runs the launcher's window: Windows' events go to egui (through winit and egui-winit),
 //! and each frame egui draws is painted in memory (`painter`) and handed to Windows
-//! (`layered`). While the launcher is hidden only its logic runs, with nothing drawn.
+//! (`layered`), or painted by the graphics card (`gpu`) while hardware acceleration is on.
+//! While the launcher is hidden only its logic runs, with nothing drawn.
 
-use crate::{layered::WindowPicture, painter::Painter, step_times, ui::LauncherApp, window};
+use crate::{event_log, gpu::GpuPicture, layered::WindowPicture, painter::Painter, step_times, ui::LauncherApp, window};
 use egui::{ViewportCommand, ViewportId, ViewportInfo};
 use std::time::{Duration, Instant};
 use windows::Win32::{Foundation::HWND, Graphics::Dwm::DwmFlush};
@@ -53,8 +54,11 @@ struct RunningLauncher {
     events_to_egui: egui_winit::State,
     /// Input from while the launcher was hidden, for its next drawn frame.
     kept_input: egui::RawInput,
+    /// Holds every texture, whichever draws.
     painter: Painter,
     picture: WindowPicture,
+    /// Draws instead of `painter` while hardware acceleration is on and works.
+    gpu: Option<GpuPicture>,
     next_frame: Option<Instant>,
     last_shown_frame: Option<Instant>,
 }
@@ -81,7 +85,7 @@ impl<F: FnOnce(&egui::Context, HWND) -> LauncherApp> Runner<F> {
         let scale = window.scale_factor() as f32;
         let events_to_egui = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, &window, Some(scale), window.theme(), Some(MAX_TEXTURE_SIDE));
         let app = start(&ctx, hwnd);
-        Ok(RunningLauncher {
+        let mut launcher = RunningLauncher {
             app,
             ctx,
             window,
@@ -90,9 +94,12 @@ impl<F: FnOnce(&egui::Context, HWND) -> LauncherApp> Runner<F> {
             kept_input: egui::RawInput::default(),
             painter: Painter::default(),
             picture: WindowPicture::default(),
+            gpu: None,
             next_frame: Some(Instant::now()),
             last_shown_frame: None,
-        })
+        };
+        launcher.follow_hardware_acceleration();
+        Ok(launcher)
     }
 }
 
@@ -174,6 +181,23 @@ impl RunningLauncher {
         self.draw_frame();
     }
 
+    /// Starts or stops drawing on the graphics card as the setting asks. A failure is shown
+    /// under the setting, and not retried until it is turned on again.
+    fn follow_hardware_acceleration(&mut self) {
+        if !self.app.wants_graphics_card() {
+            self.gpu = None;
+            self.app.graphics_card_problem = None;
+        } else if self.gpu.is_none() && self.app.graphics_card_problem.is_none() {
+            match GpuPicture::new(&self.window, self.hwnd, &self.painter) {
+                Ok(gpu) => self.gpu = Some(gpu),
+                Err(error) => {
+                    event_log::write(format_args!("hardware acceleration failed: {error}"));
+                    self.app.graphics_card_problem = Some("Not available on this computer".into());
+                }
+            }
+        }
+    }
+
     fn take_input(&mut self) -> egui::RawInput {
         let mut input = std::mem::take(&mut self.kept_input);
         input.append(self.events_to_egui.take_egui_input(&self.window));
@@ -195,16 +219,27 @@ impl RunningLauncher {
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
                 self.painter.set_texture(id, &delta);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.set_texture(id, &delta);
+                }
             }
         }
         if self.app.is_shown() {
+            self.follow_hardware_acceleration();
             let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
-            let painter = &self.painter;
-            let shown = self.picture.show(self.hwnd, width as usize, height as usize, |picture| {
-                painter.paint(picture, output.pixels_per_point, &primitives);
-            });
-            if let Err(error) = shown {
-                crate::event_log::write(format_args!("Windows refused the window's picture: {error}"));
+            let problem = match &mut self.gpu {
+                Some(gpu) => {
+                    let clip = self.app.window_clip(&self.ctx);
+                    gpu.show([width, height], output.pixels_per_point, &primitives, clip).err().map(|e| e.to_string())
+                }
+                None => {
+                    let (painter, scale) = (&self.painter, output.pixels_per_point);
+                    let shown = self.picture.show(self.hwnd, width as usize, height as usize, |picture| painter.paint(picture, scale, &primitives));
+                    shown.err().map(|e| e.to_string())
+                }
+            };
+            if let Some(problem) = problem {
+                event_log::write(format_args!("a frame could not be shown: {problem}"));
             }
             step_times::ended("picture handed to Windows");
             self.last_shown_frame = Some(Instant::now());
@@ -212,6 +247,9 @@ impl RunningLauncher {
         }
         for id in output.textures_delta.free.drain() {
             self.painter.free_texture(id);
+            if let Some(gpu) = &mut self.gpu {
+                gpu.free_texture(id);
+            }
         }
         for (_, viewport) in output.viewport_output {
             for command in viewport.commands {

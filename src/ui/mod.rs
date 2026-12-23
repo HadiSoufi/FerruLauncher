@@ -180,6 +180,8 @@ pub struct LauncherApp {
     file_search: FileSearch,
     /// Why the last file search did not use Everything though it is turned on.
     pub everything_problem: Option<String>,
+    /// Why the graphics card cannot draw the launcher, while hardware acceleration is on.
+    pub graphics_card_problem: Option<String>,
     pub icons: IconCache,
     /// The search box; its highlighted result is the highlighted pinned tile while it is
     /// empty.
@@ -305,6 +307,7 @@ impl LauncherApp {
             apps_incoming: None,
             file_search: FileSearch::spawn(wake.clone()),
             everything_problem: None,
+            graphics_card_problem: None,
             answers: Answers::spawn(test_mode.is_some(), config.answers.source.clone(), wake.clone()),
             answer: None,
             chat: None,
@@ -481,19 +484,30 @@ impl LauncherApp {
 
     /// Puts glass behind this frame's shapes.
     fn update_glass(&mut self, ctx: &egui::Context) {
-        let scale = ctx.pixels_per_point();
-        let shows_glass = self.shows_glass();
+        let shapes = if self.shows_glass() { self.shapes_in_pixels(ctx) } else { Vec::new() };
         let Some(glass) = &mut self.glass else { return };
-        let in_pixels = |&(rect, radius): &(egui::Rect, f32)| RoundedRect {
-            x: rect.min.x * scale,
-            y: rect.min.y * scale,
-            width: rect.width() * scale,
-            height: rect.height() * scale,
-            corner_radius: radius * scale,
-        };
-        let shapes: Vec<RoundedRect> = if shows_glass { self.glass_shapes.iter().map(in_pixels).collect() } else { Vec::new() };
         let [r, g, b, a] = self.palette.tint.to_srgba_unmultiplied();
         glass.set_shapes(&shapes, Tint { r, g, b, a });
+    }
+
+    fn shapes_in_pixels(&self, ctx: &egui::Context) -> Vec<RoundedRect> {
+        self.glass_shapes.iter().map(|&(rect, radius)| rounded_rect_in_pixels(ctx, rect, radius)).collect()
+    }
+
+    /// What a window drawn by the graphics card is clipped to: this frame's shapes and the
+    /// open menus and tooltips. A new region takes effect a frame after what was drawn with
+    /// it, so while shapes move this is the whole window.
+    pub fn window_clip(&self, ctx: &egui::Context) -> Vec<RoundedRect> {
+        if motion::moving(ctx) {
+            return vec![rounded_rect_in_pixels(ctx, ctx.input(|i| i.content_rect()), 0.0)];
+        }
+        let menu_radius = f32::from(ctx.global_style().visuals.menu_corner_radius.nw);
+        let menus = popups(ctx).into_iter().map(|rect| rounded_rect_in_pixels(ctx, rect, menu_radius));
+        self.shapes_in_pixels(ctx).into_iter().chain(menus).collect()
+    }
+
+    pub fn wants_graphics_card(&self) -> bool {
+        self.config.behaviour.hardware_acceleration
     }
 
     fn receive_background_work(&mut self, ctx: &egui::Context) {
@@ -1002,3 +1016,26 @@ struct FocusAttempts {
     tried_with_alt: bool,
 }
 
+fn rounded_rect_in_pixels(ctx: &egui::Context, rect: egui::Rect, corner_radius: f32) -> RoundedRect {
+    let scale = ctx.pixels_per_point();
+    RoundedRect {
+        x: rect.min.x * scale,
+        y: rect.min.y * scale,
+        width: rect.width() * scale,
+        height: rect.height() * scale,
+        corner_radius: corner_radius * scale,
+    }
+}
+
+/// The open menus and tooltips.
+fn popups(ctx: &egui::Context) -> Vec<egui::Rect> {
+    ctx.memory(|memory| {
+        memory
+            .areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|layer| matches!(layer.order, egui::Order::Foreground | egui::Order::Tooltip))
+            .filter_map(|layer| memory.area_rect(layer.id))
+            .collect()
+    })
+}

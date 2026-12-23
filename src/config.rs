@@ -158,11 +158,13 @@ impl Default for Search {
 pub struct Behaviour {
     pub hide_when_focus_lost: bool,
     pub start_with_windows: bool,
+    /// The graphics card draws the launcher instead of the processor.
+    pub hardware_acceleration: bool,
 }
 
 impl Default for Behaviour {
     fn default() -> Self {
-        Self { hide_when_focus_lost: true, start_with_windows: false }
+        Self { hide_when_focus_lost: true, start_with_windows: false, hardware_acceleration: false }
     }
 }
 

@@ -3,7 +3,7 @@
 //! triangle its centre is in, positions kept to 1/256 of a pixel).
 
 use egui::{
-    ClippedPrimitive, Color32, Rect, TextureId,
+    ClippedPrimitive, Color32, ColorImage, Rect, TextureId, TextureOptions,
     epaint::{ImageData, ImageDelta, Primitive, Vertex, textures::TextureFilter},
 };
 use std::{collections::HashMap, ops::Range};
@@ -14,6 +14,11 @@ type Pixel = u32;
 fn pixel_of(colour: Color32) -> Pixel {
     let [r, g, b, a] = colour.to_array();
     u32::from_le_bytes([b, g, r, a])
+}
+
+fn colour_of(pixel: Pixel) -> Color32 {
+    let [b, g, r, a] = pixel.to_le_bytes();
+    Color32::from_rgba_premultiplied(r, g, b, a)
 }
 
 pub struct Picture<'a> {
@@ -83,6 +88,15 @@ impl Painter {
 
     pub fn free_texture(&mut self, id: TextureId) {
         self.textures.remove(&id);
+    }
+
+    /// Every texture as egui handed it over, for another painter to take on.
+    pub fn textures(&self) -> impl Iterator<Item = (TextureId, ImageDelta)> {
+        self.textures.iter().map(|(&id, texture)| {
+            let options = if texture.blends_texels { TextureOptions::LINEAR } else { TextureOptions::NEAREST };
+            let image = ColorImage::new([texture.width, texture.height], texture.texels.iter().map(|&texel| colour_of(texel)).collect());
+            (id, ImageDelta::full(image, options))
+        })
     }
 
     /// Clears the picture and paints `primitives` in order.
@@ -379,7 +393,7 @@ fn over(colour: [f32; 4], below: Pixel) -> Pixel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{ColorImage, TextureOptions, epaint::Mesh, pos2, vec2};
+    use egui::{epaint::Mesh, pos2, vec2};
 
     const WHITE: TextureId = TextureId::Managed(0);
 
@@ -449,6 +463,17 @@ mod tests {
         painter.set_texture(id, &ImageDelta::partial([1, 2], ColorImage::filled([2, 1], Color32::BLACK), TextureOptions::LINEAR));
         let black: Vec<usize> = (0..16).filter(|&i| painter.textures[&id].texels[i] == pixel_of(Color32::BLACK)).collect();
         assert_eq!(black, [9, 10]);
+    }
+
+    #[test]
+    fn another_painter_can_take_on_the_textures() {
+        let mut painter = painter();
+        let image = ColorImage::new([2, 1], vec![Color32::from_rgb(10, 20, 30), Color32::from_black_alpha(90)]);
+        painter.set_texture(TextureId::Managed(1), &ImageDelta::full(image.clone(), TextureOptions::NEAREST));
+        let (_, taken) = painter.textures().find(|(id, _)| *id == TextureId::Managed(1)).unwrap();
+        assert_eq!(taken.options, TextureOptions::NEAREST);
+        let ImageData::Color(taken_image) = taken.image;
+        assert_eq!((taken_image.resolution(), taken_image.pixels()), (image.resolution(), image.pixels()));
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod event_loop;
 mod everything;
 mod file_search;
 mod glass;
+mod gpu;
 mod hotkey;
 mod icons;
 mod layered;

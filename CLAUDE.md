@@ -1,8 +1,8 @@
 # FerruLauncher
 
 A Windows app launcher: tap the Windows key, type, and get installed apps plus
-Everything (voidtools) file results. Rust, egui 0.38 on winit, painted without the
-graphics card, `windows` crate for Win32.
+Everything (voidtools) file results. Rust, egui 0.38 on winit, painted by the
+processor (or the graphics card, as a setting), `windows` crate for Win32.
 
 ## Layout
 
@@ -14,6 +14,12 @@ graphics card, `windows` crate for Win32.
   frame is painted. `src/painter.rs`: paints egui's triangles in memory by the rules of
   its OpenGL painter. `src/layered.rs`: hands Windows the picture and the window's size
   together (UpdateLayeredWindow).
+- `src/gpu.rs`: draws the frames through OpenGL instead (glutin, egui_glow) while the
+  Hardware acceleration setting (`behaviour.hardware_acceleration`, off by default) is on.
+  `event_loop` switches between the two before a frame, without a restart: `painter` keeps
+  every texture in both modes, and the window stops being layered and is clipped to its
+  shapes (a window region) instead. If OpenGL does not start, the processor goes on
+  drawing and the setting says so.
 - `src/hotkey.rs`: the launch shortcut (`hotkeys.launch_with` in the config). A modifier
   tapped on its own (Win by default) is caught by a low-level keyboard hook, a
   combination is registered with RegisterHotKey, and settings shows when Windows refuses
@@ -126,13 +132,20 @@ graphics card, `windows` crate for Win32.
 
 ## Facts
 
-- The launcher draws without the graphics card because its OpenGL frames (eframe's glow
+- The launcher draws without the graphics card by default because its OpenGL frames (eframe's glow
   backend, before) waited behind any program that keeps the card busy: with the card at
   100%, frames came 70 to 190 ms apart although each took 0.2 ms to work out. A higher
   graphics priority for the process changed nothing. Windows still composes the desktop
   250 times a second then, and shows a picture handed over from memory 6.6 ms later
   (median). With the card full, the search box was on screen 148 ms after a show command
-  and is now after 43 ms; the highlight moved 340 ms after an arrow key and now 60 ms. eframe also ran a hidden window only every 100 ms, which delayed opening.
+  and is now after 43 ms; the highlight moved 340 ms after an arrow key and now 60 ms.
+  With hardware acceleration on, the arrow key takes 81 to 156 ms (`gpu` does not wait for
+  the monitor's refresh, as eframe did) and memory settles near 150 MB. eframe also ran a hidden window only every 100 ms, which delayed opening.
+- Vulkan (through egui-wgpu) was tried in place of OpenGL with the card full: the arrow key
+  took 323 and 327 ms in two runs, the first results after a key 92 ms against 33, opening
+  about the same, and the exe grew by 6 MB. Direct3D 12 through the same library: 215 ms.
+- Changing WS_EX_LAYERED on a window that is showing drops it behind the other windows, so
+  `window::set_layered` puts it back on top.
 - Clicks go through a layered window's clear pixels to whatever is behind, so every shape
   has at least an alpha of 1 (`LauncherApp::glass_shape`). The glass window
   lets all clicks through (WS_EX_TRANSPARENT, which needs WS_EX_LAYERED).

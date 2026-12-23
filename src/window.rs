@@ -1,7 +1,8 @@
 //! Win32 operations on the launcher's own window that winit does not offer:
-//! turning off DWM's frame, keeping it out of Alt+Tab,
+//! turning off DWM's frame, clipping the window to its shapes, keeping it out of Alt+Tab,
 //! placing it, and taking keyboard focus from whichever app has it.
 
+use crate::glass::RoundedRect;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
@@ -9,15 +10,15 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
-                DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+                DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
                 DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-                DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+                DWMWINDOWATTRIBUTE, DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
             },
             Gdi::{
-                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CombineRgn, CreateCompatibleDC,
+                CreateDIBSection, CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
                 GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-                ReleaseDC, SRCCOPY, SelectObject,
+                RGN_OR, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
             },
         },
         System::{
@@ -135,6 +136,63 @@ fn turn_off_accent_blur(hwnd: HWND) {
     }
 }
 
+/// The window exists only inside these shapes (a window region), so clicks elsewhere go to
+/// the windows behind. Each shape is grown by `GROWTH` pixels, as a region's hard edges and
+/// CreateRoundRectRgn's rough corners would cut egui's anti-aliased edge.
+pub fn clip_to_shapes(hwnd: HWND, shapes: &[RoundedRect]) {
+    const GROWTH: f32 = 3.0;
+    unsafe {
+        let region = CreateRectRgn(0, 0, 0, 0);
+        for shape in shapes {
+            let left = (shape.x - GROWTH).floor() as i32;
+            let top = (shape.y - GROWTH).floor() as i32;
+            // The region excludes its right and bottom edges.
+            let right = (shape.x + shape.width + GROWTH).ceil() as i32 + 1;
+            let bottom = (shape.y + shape.height + GROWTH).ceil() as i32 + 1;
+            let diameter = ((shape.corner_radius + GROWTH) * 2.0).round() as i32;
+            let piece = CreateRoundRectRgn(left, top, right, bottom, diameter, diameter);
+            CombineRgn(Some(region), Some(region), Some(piece), RGN_OR);
+            let _ = DeleteObject(piece.into());
+        }
+        // On success the system owns the region.
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+        }
+    }
+}
+
+/// Gives the window back the parts `clip_to_shapes` took away.
+pub fn stop_clipping(hwnd: HWND) {
+    unsafe {
+        SetWindowRgn(hwnd, None, true);
+    }
+}
+
+/// Whether the launcher's window is layered: handed to Windows as a picture (`layered`)
+/// rather than drawn into (`gpu`).
+static LAYERED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_layered(hwnd: HWND, layered: bool) {
+    LAYERED.store(layered, Ordering::Relaxed);
+    unsafe {
+        // Writing the style back sends it through `frameless_filter`, which applies this.
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+        // The change drops the window behind the others.
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+/// Shows what is behind the window through its clear pixels, for a window that is not
+/// layered: DWM's blur-behind over an empty area, which on Windows 11 blurs nothing.
+pub fn set_clear_pixels_see_through(hwnd: HWND, see_through: bool) {
+    unsafe {
+        let nowhere = CreateRectRgn(0, 0, -1, -1);
+        let blur = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: see_through.into(), hRgnBlur: nowhere, ..Default::default() };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &blur);
+        let _ = DeleteObject(nowhere.into());
+    }
+}
+
 /// Window styles the launcher never has: the caption (title bar and border), the system
 /// menu and the minimize/maximize boxes, which DWM would draw over the content.
 const FORBIDDEN_STYLES: u32 = WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
@@ -212,7 +270,10 @@ unsafe extern "system" fn frameless_filter(
             if which == GWL_STYLE.0 {
                 change.styleNew = (change.styleNew & !FORBIDDEN_STYLES) | REQUIRED_STYLES;
             } else if which == GWL_EXSTYLE.0 {
-                change.styleNew = (change.styleNew | WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0) & !WS_EX_APPWINDOW.0;
+                change.styleNew = (change.styleNew | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0 & !WS_EX_LAYERED.0;
+                if LAYERED.load(Ordering::Relaxed) {
+                    change.styleNew |= WS_EX_LAYERED.0;
+                }
                 if never_activate == 1 {
                     change.styleNew |= WS_EX_NOACTIVATE.0;
                 }

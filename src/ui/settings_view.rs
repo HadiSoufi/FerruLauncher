@@ -245,6 +245,9 @@ fn general_page(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         rows.row("Launch on startup", |ui| {
             toggle(ui, p, &mut config.behaviour.start_with_windows);
         });
+        rows.row_with_warning("Hardware acceleration", app.graphics_card_problem.as_deref(), |ui| {
+            toggle(ui, p, &mut config.behaviour.hardware_acceleration);
+        });
     });
     card(ui, p, |rows| {
         rows.row("Settings file", |ui| {
