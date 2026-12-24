@@ -149,6 +149,7 @@ impl IconCache {
                 .name("icons".into())
                 .spawn(move || {
                     shell::init_com_for_this_thread();
+                    shell::set_up_icon_list();
                     loop {
                         let (target, width) = shared.take();
                         let pixels = shell::load_largest_icon(&target).map(|image| resample(&image, width as usize));

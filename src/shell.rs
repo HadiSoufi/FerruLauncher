@@ -2,7 +2,7 @@
 //! item icons, launching, and the start-with-Windows registry entry.
 
 use crate::config::LaunchTarget;
-use std::path::Path;
+use std::{path::Path, sync::Once};
 use windows::{
     Win32::{
         Foundation::{PROPERTYKEY, SIZE},
@@ -28,7 +28,7 @@ use windows::{
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{HSTRING, Interface, PCWSTR, PWSTR, w},
+    core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, w},
 };
 
 /// An app to list: an entry of the Applications folder, or a Steam game.
@@ -48,6 +48,23 @@ pub fn init_com_for_this_thread() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+}
+
+#[link(name = "shell32", kind = "raw-dylib")]
+unsafe extern "system" {
+    /// Exported by number only.
+    #[link_ordinal(660)]
+    fn FileIconInit(restore_from_disk: BOOL) -> BOOL;
+}
+
+/// Sets up the Shell's icon list for this process. Without it, icons first asked for on
+/// several threads at once can come back too small, or as Windows' generic ones, and the
+/// Shell keeps some of those for the life of the process.
+pub fn set_up_icon_list() {
+    static SET_UP: Once = Once::new();
+    SET_UP.call_once(|| {
+        let _ = unsafe { FileIconInit(true.into()) };
+    });
 }
 
 /// The text of a string the Shell allocated, which this frees.

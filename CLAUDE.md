@@ -212,6 +212,12 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   icon at 64 or 256), the Shell centres the smaller image in a square with a faint frame
   along every edge, which showed as a dark box; `shell::is_framed_smaller_image` spots
   that, and the next smaller size is asked for (48, 32, 24, 16).
+- The Shell's icon list has to be set up (`FileIconInit`, exported by number only) before
+  several threads ask for icons. Without it the first icons came back too small or as
+  Windows' blank page or generic program icon, and stayed so until a restart: over 30
+  fresh starts, a pinned batch file's tile was the smaller image or a blank page in
+  13, and its settings row a blank page in 1. With it, none were, at the same speed.
+  Loading one icon at a time was also right, but took 1.7 times as long.
 - When a Win tap leaks through to Windows, Search (SearchHost.exe) is in front and refuses
   the launcher focus every time.
 - The window is shown with the pointer standing still under it, so hovering a row
