@@ -7,7 +7,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
                 DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -37,9 +37,10 @@ use windows::{
             WindowsAndMessaging::{
                 BringWindowToTop, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
                 GetWindowRect, GetWindowThreadProcessId, HTCLIENT, HTNOWHERE, HTTRANSPARENT, HWND_TOPMOST,
-                IsWindowVisible, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CHAR,
+                IsWindowVisible, LWA_ALPHA, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                SystemParametersInfoW, WM_CHAR,
                 WM_KEYDOWN, WM_KEYUP, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_STYLECHANGING,
                 WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
                 WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
@@ -168,22 +169,41 @@ pub fn stop_clipping(hwnd: HWND) {
     }
 }
 
-/// Whether the launcher's window is layered: handed to Windows as a picture (`layered`)
-/// rather than drawn into (`gpu`).
+/// Whether `frameless_filter` keeps the window layered: always, except within
+/// `restart_layering`.
 static LAYERED: AtomicBool = AtomicBool::new(true);
 
-pub fn set_layered(hwnd: HWND, layered: bool) {
-    LAYERED.store(layered, Ordering::Relaxed);
+/// Makes the window show the whole pictures it is handed (`layered`).
+pub fn show_pictures(hwnd: HWND) {
+    restart_layering(hwnd);
+}
+
+/// Makes the window show what the graphics card draws into it (`gpu`). It stays layered:
+/// into a window that is not, NVIDIA's driver may draw through Direct3D, which leaves it
+/// without see-through pixels and unable to show a picture again.
+pub fn show_drawing(hwnd: HWND) {
+    restart_layering(hwnd);
     unsafe {
-        // Writing the style back sends it through `frameless_filter`, which applies this.
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+    }
+}
+
+/// A layered window takes either pictures or drawing, whichever comes first, until it stops
+/// being layered.
+fn restart_layering(hwnd: HWND) {
+    unsafe {
+        for layered in [false, true] {
+            LAYERED.store(layered, Ordering::Relaxed);
+            // Writing the style back sends it through `frameless_filter`, which applies this.
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+        }
         // The change drops the window behind the others.
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 }
 
-/// Shows what is behind the window through its clear pixels, for a window that is not
-/// layered: DWM's blur-behind over an empty area, which on Windows 11 blurs nothing.
+/// Shows what is behind the window through the clear pixels the graphics card draws: DWM's
+/// blur-behind over an empty area, which on Windows 11 blurs nothing.
 pub fn set_clear_pixels_see_through(hwnd: HWND, see_through: bool) {
     unsafe {
         let nowhere = CreateRectRgn(0, 0, -1, -1);

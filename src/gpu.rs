@@ -1,7 +1,7 @@
 //! Draws the launcher's frames on the graphics card, through Vulkan: the Hardware
 //! acceleration setting. The rest of the time `painter` and `layered` draw them.
-//! A window drawn this way is not layered, so clicks beside the shapes reach the windows
-//! behind only because the window is clipped to its shapes.
+//! A window drawn this way takes clicks on its clear pixels too, so clicks beside the shapes
+//! reach the windows behind only because the window is clipped to its shapes.
 
 use crate::{event_log, glass::RoundedRect, painter::Painter, step_times, window};
 use egui::{ClippedPrimitive, TextureId, epaint::ImageDelta};
@@ -35,9 +35,21 @@ impl GpuPicture {
     /// the window is as it was.
     pub fn new(window: &winit::window::Window, hwnd: HWND, painter: &Painter) -> Result<Self, Box<dyn Error>> {
         window::clip_to_shapes(hwnd, &[]);
-        window::set_layered(hwnd, false);
+        window::show_drawing(hwnd);
         window::set_clear_pixels_see_through(hwnd, true);
-        Self::start_vulkan(window, hwnd, painter).inspect_err(|_| give_window_back(hwnd))
+        let mut started = Self::start_vulkan(window, hwnd, painter).inspect_err(|_| give_window_back(hwnd))?;
+        started.try_out()?;
+        Ok(started)
+    }
+
+    /// Presents an empty frame and sets the surface up again, as a new window size does. The
+    /// first frame takes NVIDIA's driver half a second, and a driver may offer see-through
+    /// windows only until then.
+    fn try_out(&mut self) -> Result<(), &'static str> {
+        let size = [self.surface_settings.width, self.surface_settings.height];
+        self.paint(size, 1.0, &[])?;
+        self.surface.configure(&self.device, &self.surface_settings);
+        self.any_error()
     }
 
     fn start_vulkan(window: &winit::window::Window, hwnd: HWND, painter: &Painter) -> Result<Self, Box<dyn Error>> {
@@ -116,6 +128,16 @@ impl GpuPicture {
             window::set_visible_without_activating(self.hwnd, true);
             step_times::ended("window shown");
         }
+        self.paint(size_in_pixels, pixels_per_point, primitives)?;
+        self.clip_to(clip);
+        self.any_error()
+    }
+
+    fn any_error(&self) -> Result<(), &'static str> {
+        if self.failed.load(Ordering::Relaxed) { Err("the graphics card reported an error") } else { Ok(()) }
+    }
+
+    fn paint(&mut self, size_in_pixels: [u32; 2], pixels_per_point: f32, primitives: &[ClippedPrimitive]) -> Result<(), &'static str> {
         let frame = self.next_frame(size_in_pixels)?;
         let screen = ScreenDescriptor { size_in_pixels, pixels_per_point };
         let mut commands = self.device.create_command_encoder(&Default::default());
@@ -131,8 +153,7 @@ impl GpuPicture {
         self.renderer.render(&mut commands.begin_render_pass(&pass).forget_lifetime(), primitives, &screen);
         self.queue.submit([commands.finish()]);
         self.queue.present(frame);
-        self.clip_to(clip);
-        if self.failed.load(Ordering::Relaxed) { Err("the graphics card reported an error") } else { Ok(()) }
+        Ok(())
     }
 
     fn next_frame(&mut self, [width, height]: [u32; 2]) -> Result<wgpu::SurfaceTexture, &'static str> {
@@ -169,6 +190,6 @@ impl Drop for GpuPicture {
 /// Makes the window ready for `layered` again.
 fn give_window_back(hwnd: HWND) {
     window::set_clear_pixels_see_through(hwnd, false);
-    window::set_layered(hwnd, true);
+    window::show_pictures(hwnd);
     window::stop_clipping(hwnd);
 }

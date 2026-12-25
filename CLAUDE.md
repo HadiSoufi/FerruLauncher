@@ -17,10 +17,10 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
 - `src/gpu.rs`: draws the frames through Vulkan instead (wgpu, egui-wgpu) while the
   Hardware acceleration setting (`behaviour.hardware_acceleration`, off by default) is on.
   `event_loop` switches between the two before a frame, without a restart: `painter` keeps
-  every texture in both modes, and the window stops being layered and is clipped to its
-  shapes (a window region) instead. If Vulkan does not start, has no see-through windows
-  (which not every driver offers), or reports an error later, the processor draws and the
-  setting says so.
+  every texture in both modes, and the window is drawn into instead of handed pictures
+  (`window::show_drawing`, `show_pictures`) and clipped to its shapes (a window region). If
+  Vulkan does not start, has no see-through windows (which not every driver offers), or
+  reports an error later, the processor draws and the setting says so.
 - `src/hotkey.rs`: the launch shortcut (`hotkeys.launch_with` in the config). A modifier
   tapped on its own (Win by default) is caught by a low-level keyboard hook, a
   combination is registered with RegisterHotKey, and settings shows when Windows refuses
@@ -161,7 +161,17 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   sooner than Immediate (214 ms). With the card idle (two rounds): processor 37 and 47 ms,
   Vulkan 47 and 45.
 - Changing WS_EX_LAYERED on a window that is showing drops it behind the other windows, so
-  `window::set_layered` puts it back on top.
+  `window::restart_layering` puts it back on top.
+- NVIDIA's driver may show Vulkan frames through Direct3D (its "Vulkan/OpenGL present
+  method" setting, on auto by default). It decides at the first frame, which then takes it
+  half a second, and its choice can change from one day to the next. In a window that was
+  not layered it then offered only opaque windows (the next resize failed), and the window
+  never showed an UpdateLayeredWindow picture again, though the call succeeded: the launcher
+  stayed black. A layered window (SetLayeredWindowAttributes at full opacity) kept its
+  see-through pixels and could be handed back. So the window stays layered in both modes,
+  and `GpuPicture::try_out` presents an empty frame while the launcher is still hidden.
+  With Fifo presentation the driver did not go through Direct3D, but the search box was on
+  screen after 65 ms instead of 33.
 - Clicks go through a layered window's clear pixels to whatever is behind, so every shape
   has at least an alpha of 1 (`LauncherApp::glass_shape`). The glass window
   lets all clicks through (WS_EX_TRANSPARENT, which needs WS_EX_LAYERED).
@@ -330,6 +340,10 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   two executables to compare them (each with Everything3_x64.dll beside it). `type-every MS
   TEXT` types as a person would, without waiting for each letter's results, and
   `step-times` prints when each step of the last command ended.
+- `python tools/check_hardware_acceleration.py [EXE]` switches the setting on and off in a
+  test copy, hiding it in between, and compares the pictures; it also checks that clicks
+  beside the shapes go through. Run it after any change to `gpu.rs`, `layered.rs` or the
+  window's styles. With `VK_DRIVER_FILES=C:\none.json` set, Vulkan does not start.
 - Answers in test mode: `tools/api_stand_in.py PORT LOG` is a local stand-in for the
   Messages API and OpenAI-compatible chat completions that streams replies in each API's
   format, fails on request ("fail-auth", "fail-credit", "fail-busy", and for chat
