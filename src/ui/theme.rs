@@ -4,7 +4,7 @@ use crate::{
     config::{Appearance, Backdrop},
     window::{BrightnessBehind, brightness},
 };
-use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
+use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, style::{ScrollFadeStyle, ScrollStyle}};
 use std::sync::Arc;
 
 /// Segoe Fluent Icons / Segoe MDL2 Assets code points.
@@ -188,6 +188,25 @@ impl Palette {
     }
 }
 
+/// A thin pill, as wide as the accent bar of a highlighted row, which widens over a faint
+/// track under the pointer. `widgets::scroll_area` places it.
+fn scroll_bar() -> ScrollStyle {
+    ScrollStyle {
+        bar_width: 8.0,
+        floating_width: 3.0,
+        handle_min_length: 36.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 1.0,
+        dormant_handle_opacity: 0.35,
+        active_handle_opacity: 0.5,
+        interact_handle_opacity: 0.7,
+        // It paints the background's colour over the ends of the contents. The backgrounds here
+        // are see-through, so it would lighten the contents instead of hiding them.
+        fade: ScrollFadeStyle { strength: 0.0, ..Default::default() },
+        ..ScrollStyle::floating()
+    }
+}
+
 /// egui's widget style, adjusted to sit on glass.
 pub fn apply_style(ctx: &egui::Context, palette: &Palette) {
     let (preference, theme, base) = if palette.dark {
@@ -222,6 +241,7 @@ pub fn apply_style(ctx: &egui::Context, palette: &Palette) {
         v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, palette.hairline);
         v.menu_corner_radius = egui::CornerRadius::same(10);
         v.window_corner_radius = egui::CornerRadius::same(10);
+        style.spacing.scroll = scroll_bar();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.text_styles.insert(egui::TextStyle::Body, text(14.0));

@@ -126,32 +126,24 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
     let title_at = pos2(content.left() + 2.0, content.top() + PAGE_HEADER_HEIGHT / 2.0 + slide);
     title_painter.text(title_at, Align2::LEFT_CENTER, app.settings_page.title(), theme::semibold(20.0), p.text);
 
-    // The scroll bar floats over the right edge of the scrolled area, so the area reaches
-    // past the cards into the margin.
-    const SCROLL_BAR_ROOM: f32 = 9.0;
-    let body = content.with_min_y(content.top() + PAGE_HEADER_HEIGHT).with_max_x(content.right() + SCROLL_BAR_ROOM);
-    let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body.translate(vec2(0.0, slide))).layout(Layout::top_down(Align::Min)));
-    body_ui.set_clip_rect(body.intersect(ui.clip_rect()));
+    let body = content.with_min_y(content.top() + PAGE_HEADER_HEIGHT);
+    let bar_span = body.y_range().shrink(f32::from(CARD_RADIUS));
+    let (mut body_ui, scroll_area) = widgets::scroll_area(ui, body.translate(vec2(0.0, slide)), PAGE_PADDING, bar_span);
+    body_ui.set_clip_rect(body.with_max_x(body.right() + PAGE_PADDING).intersect(ui.clip_rect()));
     body_ui.multiply_opacity(entrance);
     let previous = app.config.clone();
     let page = app.settings_page;
-    let scrolled = egui::ScrollArea::vertical()
-        .id_salt(("settings", page.name()))
-        .max_height(body.height())
-        .auto_shrink([false, false])
-        .show(&mut body_ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin { right: SCROLL_BAR_ROOM as i8, ..Default::default() }).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 12.0;
-                match page {
-                    Page::General => general_page(app, ui, actions),
-                    Page::Appearance => appearance_page(app, ui),
-                    Page::Search => search_page(app, ui),
-                    Page::Answers => answers_page(app, ui, actions),
-                    Page::Pinned => pinned_page(app, ui, actions),
-                }
-            });
-        });
+    let scrolled = scroll_area.id_salt(("settings", page.name())).auto_shrink([false, false]).show(&mut body_ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 12.0;
+        match page {
+            Page::General => general_page(app, ui, actions),
+            Page::Appearance => appearance_page(app, ui),
+            Page::Search => search_page(app, ui),
+            Page::Answers => answers_page(app, ui, actions),
+            Page::Pinned => pinned_page(app, ui, actions),
+        }
+    });
     app.note_settings_scroll(scrolled.state.unclamped_offset().y);
     if app.config != previous {
         app.settings_changed(&ctx, &previous);
@@ -645,7 +637,7 @@ fn pin_search(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             };
             ui.add_space(4.0);
             let pointed_at = egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(4, 0))
+                .inner_margin(egui::Margin::symmetric(search_view::PANEL_PADDING as i8, 0))
                 .show(ui, |ui| search_view::result_list(app, ui, list, actions))
                 .inner;
             ui.add_space(4.0);

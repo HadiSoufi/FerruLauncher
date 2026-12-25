@@ -17,8 +17,8 @@ use crate::{
     windows_text,
 };
 use egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect,
-    Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, text::LayoutJob, vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rangef,
+    Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, text::LayoutJob, vec2,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -27,7 +27,7 @@ const CAPSULE_HEIGHT: f32 = 52.0;
 pub const SHAPE_RADIUS: f32 = CAPSULE_HEIGHT / 2.0;
 /// Space between the capsule and the panel.
 const GAP: f32 = 8.0;
-const PANEL_PADDING: f32 = 8.0;
+pub const PANEL_PADDING: f32 = 8.0;
 /// Rows and tiles inside the panel: concentric with its corners.
 const INNER_RADIUS: u8 = (SHAPE_RADIUS - PANEL_PADDING) as u8;
 const ROW_HEIGHT: f32 = 50.0;
@@ -474,7 +474,7 @@ pub struct ResultList<'a> {
     pub on_click: RowAction,
 }
 
-/// Draws the list; returns the row the pointer moved onto, if any. Only the rows in
+/// Draws the list, which has `PANEL_PADDING` beside it for the scroll bar; returns the row the pointer moved onto, if any. Only the rows in
 /// view are laid out.
 pub fn result_list(app: &LauncherApp, ui: &mut Ui, list: ResultList, actions: &mut Vec<Action>) -> Option<usize> {
     let p = app.palette;
@@ -486,13 +486,13 @@ pub fn result_list(app: &LauncherApp, ui: &mut Ui, list: ResultList, actions: &m
     ctx.data_mut(|d| d.insert_temp(selected_last_frame_id, list.selected));
     let mut pointed_at = None;
     let items = &list.search.results;
-    ui.spacing_mut().scroll =
-        egui::style::ScrollStyle { dormant_handle_opacity: 0.4, bar_outer_margin: 6.0, ..egui::style::ScrollStyle::floating() };
-    egui::ScrollArea::vertical()
+    let height = (items.len().min(list.rows_shown.max(1)) as f32 * pitch - spacing).max(0.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let bar_span = rect.y_range().shrink(f32::from(INNER_RADIUS));
+    let (mut ui, scroll_area) = widgets::scroll_area(ui, rect, PANEL_PADDING, bar_span);
+    scroll_area
         .id_salt((list.id, &list.search.text, list.search.sort.label()))
-        .max_height(list.rows_shown.max(1) as f32 * pitch - spacing)
-        .auto_shrink([false, true])
-        .show_rows(ui, ROW_HEIGHT, items.len(), |ui, in_view| {
+        .show_rows(&mut ui, ROW_HEIGHT, items.len(), |ui, in_view| {
             let highlight = ui.painter().add(egui::Shape::Noop);
             let left = ui.max_rect().left();
             let width = ui.available_width();
@@ -723,6 +723,13 @@ impl AnswerFrame {
         }
     }
 
+    fn corner_radius(self) -> f32 {
+        match self {
+            AnswerFrame::Glass => SHAPE_RADIUS,
+            AnswerFrame::InPanel => f32::from(INNER_RADIUS),
+        }
+    }
+
     fn min_height(self) -> f32 {
         match self {
             AnswerFrame::Glass => CAPSULE_HEIGHT,
@@ -840,8 +847,10 @@ fn draw_answer(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, next_frame: Rect,
         }
         painter.galley(body_rect.min, text, colour);
     } else {
-        let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body_rect).layout(Layout::top_down(Align::Min)));
-        egui::ScrollArea::vertical().id_salt("answer-scroll").max_height(body_rect.height()).show(&mut body_ui, |ui| {
+        let padding = answer.frame.padding();
+        let bar_span = Rangef::new(body_rect.top(), rect.bottom() - answer.frame.corner_radius());
+        let (mut body_ui, scroll_area) = widgets::scroll_area(ui, body_rect, padding.x, bar_span);
+        scroll_area.id_salt("answer-scroll").show(&mut body_ui, |ui| {
             let (at, _) = ui.allocate_exact_size(text.size(), Sense::hover());
             ui.painter().galley(at.min, text, colour);
         });

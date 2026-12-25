@@ -6,10 +6,10 @@ use super::{
     search_view::reply_text,
     theme,
     theme::glyph,
-    widgets::{self, PAGE_HEADER_HEIGHT, PAGE_HEIGHT, icon_button},
+    widgets::{self, PAGE_HEADER_HEIGHT, PAGE_HEIGHT, PAGE_PADDING, icon_button},
 };
 use crate::answers::{AnswerEnd, Speaker, Turn};
-use egui::{Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
+use egui::{Align, Align2, CornerRadius, Id, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 const REPLY_BOX_HEIGHT: f32 = 44.0;
 /// Your messages are at most this share of the page's width.
@@ -133,10 +133,9 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
 
     let reply_box = Rect::from_min_max(pos2(inner.left(), inner.bottom() - REPLY_BOX_HEIGHT), inner.max);
     let messages_area = Rect::from_min_max(pos2(inner.left(), inner.top() + PAGE_HEADER_HEIGHT), pos2(inner.right(), reply_box.top() - 8.0));
-    let mut messages_ui = ui.new_child(UiBuilder::new().max_rect(messages_area).layout(Layout::top_down(Align::Min)));
-    egui::ScrollArea::vertical()
+    let (mut messages_ui, scroll_area) = widgets::scroll_area(ui, messages_area, PAGE_PADDING, messages_area.y_range());
+    scroll_area
         .id_salt("chat-messages")
-        .max_height(messages_area.height())
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(&mut messages_ui, |ui| {

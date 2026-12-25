@@ -2,7 +2,8 @@
 
 use super::{LauncherApp, motion, search_view::SHAPE_RADIUS, theme, theme::{Palette, glyph}};
 use egui::{
-    self, Align, Align2, CornerRadius, Id, Key, Layout, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+    self, Align, Align2, CornerRadius, Id, Key, Layout, Margin, Pos2, Rangef, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
+    Ui, UiBuilder, pos2, vec2,
 };
 use std::ops::RangeInclusive;
 
@@ -32,6 +33,25 @@ pub fn page_header(ui: &Ui, p: Palette, area: Rect, title: &str, back_hint: &str
     painter.text(centre - vec2(2.0 * hover, 0.0), Align2::CENTER_CENTER, glyph::BACK, theme::icon(13.0), p.text);
     painter.text(pos2(centre.x + 24.0, centre.y), Align2::LEFT_CENTER, title, theme::semibold(16.0), p.text);
     back.clicked()
+}
+
+/// A scroll area over `contents`, and the `Ui` to show it in. Its bar is in the margin at
+/// the right of the contents, `margin` points wide up to the edge of the shape they are in,
+/// and runs along `bar_span`, which leaves out the shape's rounded corners.
+pub fn scroll_area(ui: &mut Ui, contents: Rect, margin: f32, bar_span: Rangef) -> (Ui, ScrollArea) {
+    const BAR_TO_EDGE: f32 = 3.0;
+    let bar_room = margin - BAR_TO_EDGE;
+    let around = contents.with_max_x(contents.right() + bar_room);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(around).layout(Layout::top_down(Align::Min)));
+    let bar_span = Rangef::new(bar_span.min, bar_span.max.max(bar_span.min));
+    let handle_min_length = &mut child.spacing_mut().scroll.handle_min_length;
+    *handle_min_length = handle_min_length.min(bar_span.span() / 2.0);
+    let area = ScrollArea::vertical()
+        .max_height(contents.height())
+        .auto_shrink([false, true])
+        .content_margin(Margin { right: bar_room as i8, ..Margin::ZERO })
+        .scroll_bar_rect(Rect::from_x_y_ranges(contents.x_range(), bar_span));
+    (child, area)
 }
 
 /// A highlighted row's fill, with the accent bar at its left. While the highlight is on

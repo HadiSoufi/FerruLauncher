@@ -80,7 +80,8 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   `tools/bench.py`.
 - `src/ui/widgets.rs`: controls the views share (the page and its header, buttons, the
   toggle, the segmented pill, the slider, the highlight with its accent bar, frameless
-  fields). `src/ui/test_mode.rs`: test mode's commands, settling and state.
+  fields, and `scroll_area`, which puts the scroll bar in the margin beside the contents,
+  along the straight part of the shape's side; its look is `theme::scroll_bar`). `src/ui/test_mode.rs`: test mode's commands, settling and state.
 - `src/ui/settings_view.rs`: pages down the left, each page's settings in cards of rows
   (name, description, control on the right). The page is a fixed height so switching
   pages does not resize the window; Ctrl+Tab moves between pages. A row lays its text
@@ -339,6 +340,9 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   key as `authorization: Bearer …`, not `x-api-key`. The real API's replies, and
   Credential Manager itself (beyond `cargo test -- --ignored credential_round_trip`), are
   not covered.
+- A menu fades in after the reply to the click that opened it, so send `state` a couple of
+  times before capturing it. `query` leaves the text cursor at the start; `type` leaves it
+  where typing does.
 - Test mode's input skips winit. To check `event_loop`'s handling of Windows' own messages,
   build a copy without `raw_input.events.clear()` in `adjust_input` and post WM_KEYDOWN and
   WM_KEYUP to its window at least 200 ms apart (sooner, the key-up overtakes the character
