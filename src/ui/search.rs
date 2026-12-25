@@ -35,6 +35,34 @@ pub struct ResultItem {
     pub size: Option<u64>,
 }
 
+impl ResultItem {
+    /// A file's extension, without the dot. As in Windows, one holds no spaces.
+    pub fn extension(&self) -> Option<&str> {
+        let (_, extension) = self.title.rsplit_once('.').filter(|_| self.kind == ResultKind::File)?;
+        (!extension.is_empty() && !extension.contains(' ')).then_some(extension)
+    }
+
+    fn type_group(&self) -> TypeGroup {
+        match (self.kind, self.extension()) {
+            (ResultKind::App, _) if matches!(self.target, LaunchTarget::SteamGame { .. }) => TypeGroup::SteamGame,
+            (ResultKind::App, _) => TypeGroup::App,
+            (ResultKind::Folder, _) => TypeGroup::Folder,
+            (ResultKind::File, Some(extension)) => TypeGroup::FileWithExtension(extension.to_lowercase()),
+            (ResultKind::File, None) => TypeGroup::FileWithoutExtension,
+        }
+    }
+}
+
+/// The groups that sorting by type makes, in their order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TypeGroup {
+    App,
+    SteamGame,
+    Folder,
+    FileWithExtension(String),
+    FileWithoutExtension,
+}
+
 /// The parts of the list under the pins, from the top. Relevance ranks them together;
 /// the other sort orders apply inside each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -240,6 +268,7 @@ fn sort_results(results: &mut Vec<ResultItem>, order: SortOrder) {
         SortOrder::Relevance => move_later_copies_last(results),
         SortOrder::Name => results.sort_by_cached_key(|r| (r.part, windows_text::name_sort_key(&r.title))),
         SortOrder::DateModified => results.sort_by_key(|r| (r.part, Reverse(r.modified))),
+        SortOrder::Type => results.sort_by_cached_key(|r| (r.part, r.type_group())),
         SortOrder::Size => results.sort_by_key(|r| (r.part, Reverse(r.size))),
     }
 }
@@ -377,6 +406,22 @@ mod tests {
             ["old note", "Note Taker", "Sticky Notes", "note 10.txt", "Note 9.txt", "a note", "new.txt", "Nostalgia Theme"]
         );
         assert_eq!(sorted(SortOrder::Relevance)[..3], ["old note", "Note Taker", "Sticky Notes"]);
+    }
+
+    #[test]
+    fn sorted_by_type_files_are_grouped_by_extension() {
+        let names = ["note.txt", "Note", "note b.PDF", "my note.txt", "note a.pdf", "note 1.0 final"];
+        let folder = FileHit { name: "note.d".into(), full_path: "C:\\note.d".into(), is_folder: true, ..Default::default() };
+        let files: Vec<FileHit> =
+            names.iter().map(|name| FileHit { name: (*name).into(), full_path: format!("C:\\{name}"), ..Default::default() }).chain([folder]).collect();
+        let history = LaunchHistory::default();
+        let sources = Sources { apps: &[], history: &history, pins: &[] };
+        let results = results_for(&Query::new("note"), &files, &sources, SortOrder::Type);
+        let types: Vec<Option<String>> = results.iter().map(|r| r.extension().map(str::to_lowercase)).collect();
+        let [pdf, txt] = ["pdf", "txt"].map(|extension| Some(extension.to_string()));
+        assert_eq!(results[0].title, "note.d");
+        assert_eq!(types, [None, pdf.clone(), pdf, txt.clone(), txt, None, None]);
+        assert_eq!(results[3].title, "note.txt", "the best match comes first in its group");
     }
 
     #[test]

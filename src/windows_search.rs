@@ -218,11 +218,11 @@ unsafe fn read_rows(rowset: &IRowset, limit: usize) -> Result<Vec<FileHit>, Stri
 /// A typed folder path ("D:\Projects\la") finds what is inside that folder by the rest of
 /// what was typed, or lists the folder when nothing follows its last backslash. Otherwise
 /// every word must start a word in the name; and separately, up to `PATH_MATCH_LIMIT`
-/// items where each word starts a word in the name or in a folder above it. Sorted by
-/// anything but relevance, the rows read are the first by `order`.
+/// items where each word starts a word in the name or in a folder above it. The rows read
+/// are the first by `order`, unless it `reads_best_matches`.
 fn queries(text: &str, order: SortOrder) -> Vec<(String, usize)> {
     let first_by = match order {
-        SortOrder::Relevance => "",
+        SortOrder::Relevance | SortOrder::Type => "",
         SortOrder::Name => " ORDER BY System.FileName",
         SortOrder::DateModified => " ORDER BY System.DateModified DESC",
         SortOrder::Size => " ORDER BY System.Size DESC",

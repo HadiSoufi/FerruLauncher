@@ -190,7 +190,7 @@ impl<F: Fn()> Worker<F> {
 
     /// Runs the queries from quickest to slowest, sending what each finds, and stops when a
     /// newer search comes in. Names starting with the text, and files opened before, are
-    /// looked for separately only when sorting by relevance, which puts them near the top.
+    /// looked for separately only when the sort order reads the best matches.
     fn search_everything(&mut self, request: &SearchRequest, instance: &str) -> Result<EverythingSearch, String> {
         let text = request.text.trim();
         let mut found = Found::default();
@@ -198,18 +198,19 @@ impl<F: Fn()> Worker<F> {
             found.add(self.everything_query(Query::Syntax, request, instance)?);
             return Ok(EverythingSearch::Finished(found.hits));
         }
-        let by_relevance = request.sort == SortOrder::Relevance;
-        if by_relevance {
+        let best_matches = request.sort.reads_best_matches();
+        if best_matches {
             found.add(self.everything_query(Query::StartsWith, request, instance)?);
             self.send_so_far(request, &found);
             if self.replaced_within(Duration::ZERO) {
                 return Ok(EverythingSearch::Replaced);
             }
         }
+        found.add(self.everything_query(Query::Folders, request, instance)?);
         let names = self.everything_query(Query::InName, request, instance)?;
         let more_names = names.len() >= Query::InName.limit();
         found.add(names);
-        if more_names && !by_relevance {
+        if more_names && !best_matches {
             return Ok(EverythingSearch::Finished(found.hits));
         }
         self.send_so_far(request, &found);

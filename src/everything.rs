@@ -112,7 +112,10 @@ struct Connection {
 pub enum Query {
     /// Names starting with the text.
     StartsWith,
-    /// The text anywhere in names (or paths, for text with a backslash).
+    /// Folders with the text anywhere in their names (or paths, for text with a backslash).
+    /// Everything lists all folders before all files, or after them, whatever the order.
+    Folders,
+    /// Files with the text anywhere in their names, or paths, likewise.
     InName,
     /// Like `InName`, among files opened before.
     OpenedBefore,
@@ -126,7 +129,7 @@ impl Query {
     /// Most results read.
     pub fn limit(self) -> usize {
         match self {
-            Query::StartsWith => 200,
+            Query::StartsWith | Query::Folders => 200,
             Query::InName | Query::Syntax => 500,
             Query::OpenedBefore | Query::InPath => 100,
         }
@@ -135,7 +138,9 @@ impl Query {
     fn text(self, typed: &str) -> String {
         match self {
             Query::StartsWith => format!("startwith:\"{typed}\""),
-            Query::InName | Query::Syntax => typed.to_string(),
+            Query::Folders => format!("folder: {typed}"),
+            Query::InName => format!("file: {typed}"),
+            Query::Syntax => typed.to_string(),
             Query::OpenedBefore => format!("runcount:>0 {typed}"),
             Query::InPath => typed.split_whitespace().map(|word| format!("path:\"{word}\"")).collect::<Vec<_>>().join(" "),
         }
@@ -145,10 +150,10 @@ impl Query {
     /// it sort every match: 0.6 s for a two-letter query, against 0.2 s.
     fn sorts(self, order: SortOrder) -> &'static [Sort] {
         match (order, self) {
-            (SortOrder::Relevance, Query::OpenedBefore | Query::Syntax) => {
+            (SortOrder::Relevance | SortOrder::Type, Query::OpenedBefore | Query::Syntax) => {
                 &[Sort::Descending(property::RUN_COUNT), Sort::Descending(property::DATE_MODIFIED)]
             }
-            (SortOrder::Relevance | SortOrder::DateModified, _) => &[Sort::Descending(property::DATE_MODIFIED)],
+            (SortOrder::Relevance | SortOrder::Type | SortOrder::DateModified, _) => &[Sort::Descending(property::DATE_MODIFIED)],
             (SortOrder::Name, _) => &[Sort::Ascending(property::NAME)],
             (SortOrder::Size, _) => &[Sort::Descending(property::SIZE)],
         }
@@ -277,6 +282,7 @@ impl Everything {
         let found = self.run(client, &format!("{}{exclusions}", query.text(text)), query.sorts(order), query.limit());
         step_times::ended(match query {
             Query::StartsWith => "names starting with it found",
+            Query::Folders => "folders found",
             Query::InName => "names holding it found",
             Query::OpenedBefore => "opened files found",
             Query::InPath => "paths found",
@@ -303,7 +309,8 @@ mod tests {
     #[test]
     fn queries_in_everything_syntax() {
         assert_eq!(Query::StartsWith.text("my note"), "startwith:\"my note\"");
-        assert_eq!(Query::InName.text("my note"), "my note");
+        assert_eq!(Query::Folders.text("my note"), "folder: my note");
+        assert_eq!(Query::InName.text("my note"), "file: my note");
         assert_eq!(Query::OpenedBefore.text("my note"), "runcount:>0 my note");
         assert_eq!(Query::InPath.text("my note"), "path:\"my\" path:\"note\"");
     }

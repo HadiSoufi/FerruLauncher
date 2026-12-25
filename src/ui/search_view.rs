@@ -45,7 +45,7 @@ const ANSWER_LABEL_HEIGHT: f32 = 18.0;
 const COPIED_NOTICE: Duration = Duration::from_millis(1500);
 const SORT_MENU_WIDTH: f32 = 150.0;
 /// Room below the capsule for the sort menu, however few results there are.
-const SORT_MENU_ROOM: f32 = 150.0;
+const SORT_MENU_ROOM: f32 = 22.0 + 32.0 * SortOrder::ALL.len() as f32;
 
 /// At least the height of the search view with `rows_shown` results, in points
 /// (each row with its spacing, plus the status line under the list, are rounded up).
@@ -534,17 +534,18 @@ pub fn result_list(app: &LauncherApp, ui: &mut Ui, list: ResultList, actions: &m
     pointed_at
 }
 
-/// The date or size a list sorted by it shows at the right of the item's row.
+/// The date, type or size a list sorted by it shows at the right of the item's row.
 pub fn sorted_detail(item: &ResultItem, sort: SortOrder) -> Option<String> {
     match sort {
         SortOrder::Relevance | SortOrder::Name => None,
         SortOrder::DateModified => windows_text::time_or_date(item.modified?),
+        SortOrder::Type => Some(item.extension()?.to_uppercase()),
         SortOrder::Size => Some(windows_text::file_size(item.size?)),
     }
 }
 
-/// One result: its icon, name, and path under the name. On the right, the date or size the
-/// list is sorted by, or else what the item is; always the latter for pins, which are on top
+/// One result: its icon, name, and path under the name. On the right, the date, type or size
+/// the list is sorted by, or else what the item is; always the latter for pins, which are on top
 /// whatever the order.
 fn result_row(app: &LauncherApp, ui: &Ui, painter: &egui::Painter, rect: Rect, item: &ResultItem, pinned: bool, sort: SortOrder) {
     let p = app.palette;

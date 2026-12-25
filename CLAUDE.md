@@ -40,9 +40,10 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   first, and what each finds is sent on at once (`more_to_come`); a newer search ends it
   between queries. The results keep the previous text's files until the last outcome.
   When more files match than are read, the sort order decides which are read; sorted by
-  anything but relevance, only the name query and the path query run.
+  name, date or size, only the folder, name and path queries run. Relevance and type read
+  the best matches (`SortOrder::reads_best_matches`).
   `src/everything.rs`: Everything SDK3 through `Everything3_x64.dll`: names starting with
-  the query, the query anywhere in names, then either files opened before (when there were
+  the query, folders and then files with the query anywhere in names, then either files opened before (when there were
   more names than are read) or, once typing pauses, every word anywhere in the path.
   `src/windows_search.rs`: the Windows Search index (SystemIndex) through OLE DB, on a
   thread of its own: words matched as word starts in names (CONTAINS), separately in
@@ -96,13 +97,13 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
   unpins. A dragged pin lifts into a tile that follows the pointer while the others slide
   aside, saved as the order changes. The Search page groups Everything Search and Steam
   Library under Integrations.
-- Sort order (`config::SortOrder`: relevance, name, date modified, size): `search.sort_by`
+- Sort order (`config::SortOrder`: relevance, name, date modified, type, size): `search.sort_by`
   is what each showing starts with; the button in the search box, shown while there is
   text, and Ctrl+S change `Search::sort` until the launcher hides. Under the pins, the
   orders other than relevance sort inside three parts (`ListPart`): apps, files with the
   query in their names, and loose matches (only the path matches, or letters spread over
-  an app's name). Rows show the date or size they are sorted by. `src/windows_text.rs`:
-  dates, sizes and name order as Windows writes and sorts them.
+  an app's name). Rows show the date, extension or size they are sorted by.
+  `src/windows_text.rs`: dates, sizes and name order as Windows writes and sorts them.
 - Results: every match, `search.rows_shown` rows at a time in a scrolling list (only the
   rows in view are laid out); the list scrolls to the selected row when the selection
   moves. Past the first two files of one name, its other copies go to the end.
@@ -173,7 +174,11 @@ processor (or the graphics card, as a setting), `windows` crate for Win32.
 - The Shell takes about 40 ms to make an app's 256 px icon the first time in a process, and
   4 ms after that; scaling it here takes 0.5 ms.
 - Asking Everything for sizes and dates, or sorting by name or size, takes no longer than
-  sorting by date. Windows Search takes no longer with ORDER BY than without.
+  sorting by date. Windows Search takes no longer with ORDER BY than without. Everything
+  lists all folders before all files when sorting up and after them when sorting down (its
+  folders-first setting only chooses which), so with more matches than are read a query for
+  both gives files alone or folders alone: `Query::Folders` (15 ms) and `Query::InName`
+  read them apart.
 - Names are sorted by LCMapStringEx sort keys (`windows_text::name_sort_key`), which are
   plain bytes: Rust's sort may panic on a comparison that is not consistent.
 - Memory settles near 100 MB (working set), 40 MB of it over the first hundred icons. It

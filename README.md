@@ -19,7 +19,7 @@ So, this is my solution. Written in Rust for maximum performance, with specializ
 - **Incredible Speed:** Written in Rust for maximum responsiveness
 - **Fully replaces the Start Menu:** If you bind Win as the launch key, you can optionally suppress the Start Menu entirely
 - **Fast, complete searches:** Connects with Everything Search for best-in-class searches, or use Windows' built-in indexing
-- **Sort your way:** Order results by relevance, name, date modified, or size
+- **Sort your way:** Order results by relevance, name, date modified, type, or size
 - **Steam integration:** So you can skip Steam and launch your games
 - **AI integration:** Link your Anthropic, OpenAI, Google, or OpenRouter account and get quick answers inside of FerruLauncher
 - **Looks at home on your desktop**: blurred glass, with Windows colors, light or dark mode, or colors you pick.

@@ -125,20 +125,30 @@ pub enum SortOrder {
     Name,
     /// Newest first.
     DateModified,
+    /// Folders, then files by extension, the best match first in each group.
+    Type,
     /// Largest first.
     Size,
 }
 
 impl SortOrder {
-    pub const ALL: [SortOrder; 4] = [SortOrder::Relevance, SortOrder::Name, SortOrder::DateModified, SortOrder::Size];
+    pub const ALL: [SortOrder; 5] =
+        [SortOrder::Relevance, SortOrder::Name, SortOrder::DateModified, SortOrder::Type, SortOrder::Size];
 
     pub fn label(self) -> &'static str {
         match self {
             SortOrder::Relevance => "Relevance",
             SortOrder::Name => "Name",
             SortOrder::DateModified => "Date modified",
+            SortOrder::Type => "Type",
             SortOrder::Size => "Size",
         }
+    }
+
+    /// Whether, of more files than are read, the best matches are read rather than the first
+    /// by this order. Sorted by type, the first could all be folders.
+    pub fn reads_best_matches(self) -> bool {
+        matches!(self, SortOrder::Relevance | SortOrder::Type)
     }
 
     /// The one after it in `ALL`, and the first after the last.
