@@ -114,6 +114,40 @@ impl Default for Hotkeys {
     }
 }
 
+/// What search results are sorted by.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    /// Best match first.
+    #[default]
+    Relevance,
+    /// A to Z.
+    Name,
+    /// Newest first.
+    DateModified,
+    /// Largest first.
+    Size,
+}
+
+impl SortOrder {
+    pub const ALL: [SortOrder; 4] = [SortOrder::Relevance, SortOrder::Name, SortOrder::DateModified, SortOrder::Size];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortOrder::Relevance => "Relevance",
+            SortOrder::Name => "Name",
+            SortOrder::DateModified => "Date modified",
+            SortOrder::Size => "Size",
+        }
+    }
+
+    /// The one after it in `ALL`, and the first after the last.
+    pub fn next(self) -> SortOrder {
+        let index = Self::ALL.iter().position(|order| *order == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Search {
@@ -126,6 +160,8 @@ pub struct Search {
     /// Results shown at once; the list scrolls to the rest.
     #[serde(alias = "max_results")]
     pub rows_shown: usize,
+    /// The sort order each showing of the launcher starts with.
+    pub sort_by: SortOrder,
     /// Paths whose contents never appear in file results.
     pub excluded_paths: Vec<String>,
 }
@@ -137,6 +173,7 @@ impl Default for Search {
             everything_instance: String::new(),
             steam_enabled: true,
             rows_shown: 9,
+            sort_by: SortOrder::Relevance,
             excluded_paths: vec![
                 "C:\\Windows\\Prefetch\\".into(),
                 "C:\\Windows\\WinSxS\\".into(),

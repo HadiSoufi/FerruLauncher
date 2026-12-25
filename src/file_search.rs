@@ -3,7 +3,7 @@
 //! waiting.
 
 use crate::{
-    config,
+    config::{self, SortOrder},
     everything::{self, Everything, Query},
     step_times,
     windows_search::WindowsSearch,
@@ -15,18 +15,24 @@ use std::{
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FileHit {
     pub name: String,
     pub full_path: String,
     pub is_folder: bool,
     /// How often it was opened, as Everything counts; 0 from Windows Search.
     pub opened_count: u32,
+    /// When it was last changed, as a FILETIME: 100 ns steps since 1601, in UTC.
+    pub modified: Option<u64>,
+    /// In bytes. Windows Search knows no folder's size.
+    pub size: Option<u64>,
 }
 
 struct SearchRequest {
     id: u64,
     text: String,
+    /// Decides which files are read when more match than are read.
+    sort: SortOrder,
     /// Trimmed, lowercase and not empty.
     excluded_paths: Vec<String>,
     /// The Everything instance to ask (empty for the unnamed one); None when Everything
@@ -167,7 +173,7 @@ impl<F: Fn()> Worker<F> {
                 Err(reason) => everything_problem = Some(reason),
             }
         }
-        Some(match self.windows_search(&request.text) {
+        Some(match self.windows_search(&request.text, request.sort) {
             Ok(hits) => {
                 let hits = without_excluded(hits, &request.excluded_paths);
                 SearchOutcome::Hits { id, hits, source: FileSource::WindowsSearch, more_to_come: false, everything_problem }
@@ -183,7 +189,8 @@ impl<F: Fn()> Worker<F> {
     }
 
     /// Runs the queries from quickest to slowest, sending what each finds, and stops when a
-    /// newer search comes in.
+    /// newer search comes in. Names starting with the text, and files opened before, are
+    /// looked for separately only when sorting by relevance, which puts them near the top.
     fn search_everything(&mut self, request: &SearchRequest, instance: &str) -> Result<EverythingSearch, String> {
         let text = request.text.trim();
         let mut found = Found::default();
@@ -191,14 +198,20 @@ impl<F: Fn()> Worker<F> {
             found.add(self.everything_query(Query::Syntax, request, instance)?);
             return Ok(EverythingSearch::Finished(found.hits));
         }
-        found.add(self.everything_query(Query::StartsWith, request, instance)?);
-        self.send_so_far(request, &found);
-        if self.replaced_within(Duration::ZERO) {
-            return Ok(EverythingSearch::Replaced);
+        let by_relevance = request.sort == SortOrder::Relevance;
+        if by_relevance {
+            found.add(self.everything_query(Query::StartsWith, request, instance)?);
+            self.send_so_far(request, &found);
+            if self.replaced_within(Duration::ZERO) {
+                return Ok(EverythingSearch::Replaced);
+            }
         }
         let names = self.everything_query(Query::InName, request, instance)?;
         let more_names = names.len() >= Query::InName.limit();
         found.add(names);
+        if more_names && !by_relevance {
+            return Ok(EverythingSearch::Finished(found.hits));
+        }
         self.send_so_far(request, &found);
         let (last_query, pause) = if more_names {
             // Files matching by path alone rank below every name, so hundreds down here.
@@ -215,7 +228,7 @@ impl<F: Fn()> Worker<F> {
 
     fn everything_query(&mut self, query: Query, request: &SearchRequest, instance: &str) -> Result<Vec<FileHit>, String> {
         let everything = self.everything.as_mut().map_err(|reason| reason.clone())?;
-        everything.search(query, request.text.trim(), &request.excluded_paths, instance)
+        everything.search(query, request.text.trim(), request.sort, &request.excluded_paths, instance)
     }
 
     fn send_so_far(&self, request: &SearchRequest, found: &Found) {
@@ -228,12 +241,12 @@ impl<F: Fn()> Worker<F> {
         });
     }
 
-    fn windows_search(&mut self, text: &str) -> Result<Vec<FileHit>, String> {
+    fn windows_search(&mut self, text: &str, sort: SortOrder) -> Result<Vec<FileHit>, String> {
         let search = match self.windows_search.take() {
             Some(search) => search,
             None => WindowsSearch::connect()?,
         };
-        let hits = search.search(text)?;
+        let hits = search.search(text, sort)?;
         self.windows_search = Some(search);
         Ok(hits)
     }
@@ -272,15 +285,16 @@ impl FileSearch {
         Self { jobs: job_tx, outcomes: outcome_rx, last_id: 0 }
     }
 
-    /// Searches for `text` with the file search settings; returns the id its outcome will
-    /// carry. Ids start at 1.
-    pub fn search(&mut self, text: &str, settings: &config::Search) -> u64 {
+    /// Searches for `text` with the file search settings, for a list sorted by `sort`;
+    /// returns the id its outcome will carry. Ids start at 1.
+    pub fn search(&mut self, text: &str, sort: SortOrder, settings: &config::Search) -> u64 {
         self.last_id += 1;
         let excluded_paths =
             settings.excluded_paths.iter().map(|path| path.trim().to_lowercase()).filter(|path| !path.is_empty()).collect();
         let request = SearchRequest {
             id: self.last_id,
             text: text.to_string(),
+            sort,
             excluded_paths,
             everything_instance: settings.everything_enabled.then(|| settings.everything_instance.clone()),
         };
@@ -299,7 +313,7 @@ mod tests {
     use super::*;
 
     fn request(id: u64, text: &str) -> SearchRequest {
-        SearchRequest { id, text: text.into(), excluded_paths: Vec::new(), everything_instance: None }
+        SearchRequest { id, text: text.into(), sort: SortOrder::Relevance, excluded_paths: Vec::new(), everything_instance: None }
     }
 
     fn worker() -> (Sender<Job>, Receiver<SearchOutcome>, Worker<fn()>) {
@@ -330,7 +344,7 @@ mod tests {
 
     #[test]
     fn a_file_found_by_several_queries_is_listed_once() {
-        let hit = |path: &str| FileHit { name: "a.txt".into(), full_path: path.into(), is_folder: false, opened_count: 0 };
+        let hit = |path: &str| FileHit { name: "a.txt".into(), full_path: path.into(), ..Default::default() };
         let mut found = Found::default();
         found.add(vec![hit("C:\\a.txt"), hit("C:\\b\\a.txt")]);
         found.add(vec![hit("c:\\A.TXT"), hit(""), hit("C:\\c\\a.txt")]);

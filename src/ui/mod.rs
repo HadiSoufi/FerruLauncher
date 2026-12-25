@@ -383,8 +383,8 @@ impl LauncherApp {
             "shown by {trigger}; {} was in front",
             event_log::describe_window(window::foreground_window())
         ));
-        self.search.reset(self.first_query.take().unwrap_or_default());
-        self.pin_search.reset(String::new());
+        self.search.reset(self.first_query.take().unwrap_or_default(), self.config.search.sort_by);
+        self.pin_search.reset(String::new(), self.config.search.sort_by);
         self.dragged_pin = None;
         self.active_shape = ActiveShape::SearchBox;
         self.view = View::Search;
@@ -793,8 +793,12 @@ impl LauncherApp {
             shell::set_start_with_windows(config.behaviour.start_with_windows);
         }
         if config.search != previous.search {
-            self.search.search_again();
-            self.pin_search.search_again();
+            for search in [&mut self.search, &mut self.pin_search] {
+                search.search_again();
+                if config.search.sort_by != previous.search.sort_by {
+                    search.sort = config.search.sort_by;
+                }
+            }
         }
         if config.search.steam_enabled != previous.search.steam_enabled {
             self.reload_apps(ctx);

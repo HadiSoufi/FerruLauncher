@@ -1,14 +1,14 @@
 //! File search through the Windows Search index (its SystemIndex catalog), queried with
 //! SQL over OLE DB. Used when Everything is turned off or cannot be reached.
 
-use crate::file_search::FileHit;
+use crate::{config::SortOrder, file_search::FileHit};
 use std::mem::offset_of;
 use windows::{
     Win32::System::{
         Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         Search::{
             DBACCESSOR_ROWDATA, DBBINDING, DBMEMOWNER_CLIENTOWNED, DBPARAMIO_NOTPARAM, DBPART_LENGTH,
-            DBPART_STATUS, DBPART_VALUE, DBSTATUS_S_OK, DBTYPE_WSTR, HACCESSOR, IAccessor, ICommand, ICommandText,
+            DBPART_STATUS, DBPART_VALUE, DBSTATUS_S_OK, DBTYPE_FILETIME, DBTYPE_UI8, DBTYPE_WSTR, HACCESSOR, IAccessor, ICommand, ICommandText,
             IDBCreateCommand, IDBCreateSession, IDBInitialize, IDataInitialize, IRowset, MSDAINITIALIZE,
         },
     },
@@ -33,7 +33,7 @@ pub struct WindowsSearch {
 }
 
 /// One result row as the accessor writes it: each column's status, length in bytes and
-/// text. A longer value comes back truncated, with a status other than OK.
+/// value. A longer text comes back truncated, with a status other than OK.
 #[repr(C)]
 struct Row {
     path_status: u32,
@@ -45,10 +45,20 @@ struct Row {
     item_type_status: u32,
     item_type_bytes: usize,
     item_type: [u16; 64],
+    modified_status: u32,
+    modified_bytes: usize,
+    modified: u64,
+    size_status: u32,
+    size_bytes: usize,
+    size: u64,
+}
+
+fn is_ok(status: u32) -> bool {
+    status == DBSTATUS_S_OK.0 as u32
 }
 
 fn text_of(status: u32, bytes: usize, text: &[u16]) -> Option<String> {
-    (status == DBSTATUS_S_OK.0 as u32).then(|| String::from_utf16_lossy(&text[..(bytes / 2).min(text.len())]))
+    is_ok(status).then(|| String::from_utf16_lossy(&text[..(bytes / 2).min(text.len())]))
 }
 
 fn describe(error: windows::core::Error) -> String {
@@ -74,9 +84,9 @@ impl WindowsSearch {
     }
 
     /// Files and folders for `text` (see `queries`), in no particular order.
-    pub fn search(&self, text: &str) -> Result<Vec<FileHit>, String> {
+    pub fn search(&self, text: &str, order: SortOrder) -> Result<Vec<FileHit>, String> {
         let mut hits = Vec::new();
-        for (sql, most) in queries(text) {
+        for (sql, most) in queries(text, order) {
             hits.extend(self.run(&sql, most)?);
         }
         let mut seen = std::collections::HashSet::new();
@@ -99,7 +109,7 @@ impl WindowsSearch {
 }
 
 unsafe fn read_rows(rowset: &IRowset, limit: usize) -> Result<Vec<FileHit>, String> {
-    let binding = |column: usize, value: usize, bytes: usize, status: usize, max_bytes: usize| DBBINDING {
+    let binding = |column: usize, kind: i32, value: usize, bytes: usize, status: usize, max_bytes: usize| DBBINDING {
         iOrdinal: column,
         obValue: value,
         obLength: bytes,
@@ -108,20 +118,44 @@ unsafe fn read_rows(rowset: &IRowset, limit: usize) -> Result<Vec<FileHit>, Stri
         dwMemOwner: DBMEMOWNER_CLIENTOWNED.0 as u32,
         eParamIO: DBPARAMIO_NOTPARAM.0 as u32,
         cbMaxLen: max_bytes,
-        wType: DBTYPE_WSTR.0 as u16,
+        wType: kind as u16,
         ..Default::default()
     };
     // The columns of the SELECT in `queries`, in order.
     let bindings = [
-        binding(1, offset_of!(Row, path), offset_of!(Row, path_bytes), offset_of!(Row, path_status), size_of::<[u16; 1024]>()),
-        binding(2, offset_of!(Row, name), offset_of!(Row, name_bytes), offset_of!(Row, name_status), size_of::<[u16; 512]>()),
+        binding(
+            1,
+            DBTYPE_WSTR.0,
+            offset_of!(Row, path),
+            offset_of!(Row, path_bytes),
+            offset_of!(Row, path_status),
+            size_of::<[u16; 1024]>(),
+        ),
+        binding(
+            2,
+            DBTYPE_WSTR.0,
+            offset_of!(Row, name),
+            offset_of!(Row, name_bytes),
+            offset_of!(Row, name_status),
+            size_of::<[u16; 512]>(),
+        ),
         binding(
             3,
+            DBTYPE_WSTR.0,
             offset_of!(Row, item_type),
             offset_of!(Row, item_type_bytes),
             offset_of!(Row, item_type_status),
             size_of::<[u16; 64]>(),
         ),
+        binding(
+            4,
+            DBTYPE_FILETIME.0,
+            offset_of!(Row, modified),
+            offset_of!(Row, modified_bytes),
+            offset_of!(Row, modified_status),
+            size_of::<u64>(),
+        ),
+        binding(5, DBTYPE_UI8.0, offset_of!(Row, size), offset_of!(Row, size_bytes), offset_of!(Row, size_status), size_of::<u64>()),
     ];
     unsafe {
         let accessors: IAccessor = rowset.cast().map_err(describe)?;
@@ -155,7 +189,14 @@ unsafe fn read_rows(rowset: &IRowset, limit: usize) -> Result<Vec<FileHit>, Stri
                     continue;
                 };
                 let item_type = text_of(row.item_type_status, row.item_type_bytes, &row.item_type).unwrap_or_default();
-                hits.push(FileHit { name, full_path, is_folder: item_type == FOLDER_ITEM_TYPE, opened_count: 0 });
+                hits.push(FileHit {
+                    name,
+                    full_path,
+                    is_folder: item_type == FOLDER_ITEM_TYPE,
+                    opened_count: 0,
+                    modified: is_ok(row.modified_status).then_some(row.modified),
+                    size: is_ok(row.size_status).then_some(row.size),
+                });
             }
             if obtained > 0 {
                 let _ = rowset.ReleaseRows(obtained, handles.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
@@ -177,13 +218,20 @@ unsafe fn read_rows(rowset: &IRowset, limit: usize) -> Result<Vec<FileHit>, Stri
 /// A typed folder path ("D:\Projects\la") finds what is inside that folder by the rest of
 /// what was typed, or lists the folder when nothing follows its last backslash. Otherwise
 /// every word must start a word in the name; and separately, up to `PATH_MATCH_LIMIT`
-/// items where each word starts a word in the name or in a folder above it.
-fn queries(text: &str) -> Vec<(String, usize)> {
+/// items where each word starts a word in the name or in a folder above it. Sorted by
+/// anything but relevance, the rows read are the first by `order`.
+fn queries(text: &str, order: SortOrder) -> Vec<(String, usize)> {
+    let first_by = match order {
+        SortOrder::Relevance => "",
+        SortOrder::Name => " ORDER BY System.FileName",
+        SortOrder::DateModified => " ORDER BY System.DateModified DESC",
+        SortOrder::Size => " ORDER BY System.Size DESC",
+    };
     let select = |condition: String, most: usize| {
         (
             format!(
-                "SELECT TOP {most} System.ItemPathDisplay, System.FileName, System.ItemType FROM SystemIndex \
-                 WHERE SCOPE='file:' AND {condition}"
+                "SELECT TOP {most} System.ItemPathDisplay, System.FileName, System.ItemType, System.DateModified, System.Size \
+                 FROM SystemIndex WHERE SCOPE='file:' AND {condition}{first_by}"
             ),
             most,
         )
@@ -249,7 +297,7 @@ mod tests {
 
     #[test]
     fn words_match_names_and_separately_paths() {
-        let queries = queries("calc rs");
+        let queries = queries("calc rs", SortOrder::Relevance);
         assert_eq!(queries.len(), 2);
         assert!(queries[0].0.contains("CONTAINS(System.FileName, '\"calc*\" AND \"rs*\"')"), "{}", queries[0].0);
         assert!(queries[0].0.starts_with(&format!("SELECT TOP {NAME_MATCH_LIMIT} ")), "{}", queries[0].0);
@@ -259,7 +307,7 @@ mod tests {
 
     #[test]
     fn a_typed_folder_is_searched_inside() {
-        let queries = queries("D:\\Projects\\la");
+        let queries = queries("D:\\Projects\\la", SortOrder::Relevance);
         assert_eq!(queries.len(), 1);
         assert!(queries[0].0.contains("SCOPE='file:D:\\Projects' AND CONTAINS(System.FileName, '\"la*\"')"), "{}", queries[0].0);
         assert!(queries_for_listing("D:\\Projects\\").contains("DIRECTORY='file:D:\\Projects'"));
@@ -267,20 +315,50 @@ mod tests {
     }
 
     fn queries_for_listing(text: &str) -> String {
-        queries(text).remove(0).0
+        queries(text, SortOrder::Relevance).remove(0).0
     }
 
     #[test]
     fn a_path_without_a_drive_is_searched_by_its_words() {
-        let queries = queries("projects\\launcher");
+        let queries = queries("projects\\launcher", SortOrder::Relevance);
         assert!(queries[0].0.contains("'\"projects*\" AND \"launcher*\"'"), "{}", queries[0].0);
     }
 
     #[test]
     fn quotes_and_wildcards_cannot_break_out() {
         assert_eq!(index_words("it's \"a*b?\" c:"), vec!["its", "ab", "c"]);
-        assert!(queries("\"\" ' *").is_empty());
-        assert!(queries("D:\\it's\\")[0].0.contains("DIRECTORY='file:D:\\it''s'"));
+        assert!(queries("\"\" ' *", SortOrder::Relevance).is_empty());
+        assert!(queries("D:\\it's\\", SortOrder::Relevance)[0].0.contains("DIRECTORY='file:D:\\it''s'"));
+    }
+
+    #[test]
+    fn every_query_asks_for_the_first_rows_by_the_sort_order() {
+        for (sql, _) in queries("calc rs", SortOrder::Size) {
+            assert!(sql.ends_with(" ORDER BY System.Size DESC"), "{sql}");
+        }
+        assert!(!queries("calc rs", SortOrder::Relevance)[0].0.contains("ORDER BY"));
+    }
+
+    /// Dates and sizes from this computer's own index, against the files themselves.
+    #[test]
+    #[ignore]
+    fn windows_search_sorts_and_reads_dates_and_sizes() {
+        use std::os::windows::fs::MetadataExt;
+        crate::shell::init_com_for_this_thread();
+        let search = WindowsSearch::connect().expect("connect");
+        for order in SortOrder::ALL {
+            let started = std::time::Instant::now();
+            let hits = search.search("re", order).expect("search");
+            let took = started.elapsed();
+            let (mut checked, mut dates_right, mut sizes_right) = (0, 0, 0);
+            for hit in hits.iter().filter(|hit| !hit.is_folder).take(100) {
+                let Ok(file) = std::fs::metadata(&hit.full_path) else { continue };
+                checked += 1;
+                dates_right += usize::from(hit.modified.is_some_and(|m| m.abs_diff(file.last_write_time()) < 20_000_000));
+                sizes_right += usize::from(hit.size == Some(file.file_size()));
+            }
+            println!("{order:?}: {} hits in {took:?}; of {checked} files, dates right {dates_right}, sizes right {sizes_right}", hits.len());
+        }
     }
 
     /// Runs a query against this computer's own index: `cargo test -- --ignored windows_search`.
@@ -293,7 +371,7 @@ mod tests {
         println!("connected in {:?}", started.elapsed());
         for query in ["calc", "launcher", "readme", "calc rs", "projects launcher", "D:\\Projects\\", "D:\\Projects\\la", "zzzqqqxxnothing"] {
             let started = std::time::Instant::now();
-            let hits = search.search(query).expect("search");
+            let hits = search.search(query, SortOrder::Relevance).expect("search");
             println!("{query:?}: {} hits in {:?}", hits.len(), started.elapsed());
             for hit in hits.iter().take(4) {
                 println!("    {}{}  ({})", hit.name, if hit.is_folder { " [folder]" } else { "" }, hit.full_path);

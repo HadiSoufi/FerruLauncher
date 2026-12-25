@@ -3,7 +3,8 @@
 
 use super::{
     ActiveShape, AnswerState, LauncherApp, View, motion,
-    search::{FileSearchStatus, ResultItem},
+    search::{FileSearchStatus, ResultItem, Search},
+    search_view,
 };
 use crate::{
     answers::{AnswerEnd, Speaker},
@@ -170,8 +171,10 @@ impl LauncherApp {
             Some(FileSource::WindowsSearch) => "windows-search",
             None => "none",
         };
-        let rows_of = |items: &[ResultItem]| -> Vec<String> {
-            items.iter().take(12).map(|r| format!("{} | {}", r.title, r.subtitle)).collect()
+        let rows_of = |search: &Search| -> Vec<String> {
+            let (items, sort) = (&search.results, search.sort);
+            let detail = |r: &ResultItem, sort| search_view::sorted_detail(r, sort).map(|text| format!(" | {text}")).unwrap_or_default();
+            items.iter().take(12).map(|r| format!("{} | {}{}", r.title, r.subtitle, detail(r, sort))).collect()
         };
         let dragged_pin = self
             .dragged_pin
@@ -203,7 +206,7 @@ impl LauncherApp {
             }
         };
         format!(
-            "visible={} view={view} query={:?} results={} pinned={} selected={} active_shape={} file_search={file_search} \
+            "visible={} view={view} query={:?} sorted_by={:?} default_sort={:?} results={} pinned={} selected={} active_shape={} file_search={file_search} \
              files_from={files_from} everything_problem={:?} result_rows={:?} answer={answer} chat={chat} \
              waiting_for={:?} launch_with={} ask_with={:?} recording_ask_key={} recording_shortcut={} shortcut_problem={:?} pin_search={:?} pin_search_results={} \
              pin_search_rows={:?} pin_search_selected={} pinned_names={:?} dragged_pin={dragged_pin} \
@@ -211,12 +214,14 @@ impl LauncherApp {
              window={x},{y},{width}x{height} shapes_in_window_pixels=[{}] scale={scale}",
             if self.visible { "yes" } else { "no" },
             self.search.text,
+            self.search.sort,
+            self.config.search.sort_by,
             self.search.results.len(),
             self.config.pinned.len(),
             if self.active_shape == ActiveShape::AnswerCard { "answer-card".to_string() } else { self.search.selected.to_string() },
             self.active_shape.name(),
             self.everything_problem.as_deref().unwrap_or("none"),
-            rows_of(&self.search.results),
+            rows_of(&self.search),
             self.waiting_for,
             self.config.hotkeys.launch_with,
             self.config.answers.ask_with,
@@ -225,7 +230,7 @@ impl LauncherApp {
             self.recorded_shortcut_problem.unwrap_or("none"),
             self.pin_search.text,
             self.pin_search.results.len(),
-            rows_of(&self.pin_search.results),
+            rows_of(&self.pin_search),
             self.pin_search.selected,
             self.config.pinned.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             if self.palette.dark { "dark" } else { "light" },

@@ -60,6 +60,7 @@ impl AskKey {
             (Modifiers::CTRL, Key::Enter),
             (Modifiers::CTRL | Modifiers::SHIFT, Key::Enter),
             (Modifiers::CTRL, Key::P),
+            (Modifiers::CTRL, Key::S),
             (Modifiers::CTRL, Key::Comma),
             (Modifiers::CTRL, Key::Tab),
             (Modifiers::CTRL | Modifiers::SHIFT, Key::Tab),

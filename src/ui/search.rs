@@ -1,14 +1,17 @@
 //! A search box's state, and what it shows for its text: matching pins first, then apps,
-//! Steam games and files, ranked.
+//! Steam games and files, ranked or in another sort order.
 
 use crate::{
-    config::{self, LaunchHistory, LaunchTarget, PinnedItem},
+    config::{self, LaunchHistory, LaunchTarget, PinnedItem, SortOrder},
     file_search::{FileHit, FileSearch, FileSource, SearchOutcome},
     ranking::{self, Query, ResultKind},
     shell::InstalledApp,
-    step_times,
+    step_times, windows_text,
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 /// Files are searched for once the query is at least this long.
 const MIN_FILE_QUERY_CHARS: usize = 2;
@@ -26,6 +29,22 @@ pub struct ResultItem {
     pub kind: ResultKind,
     pub target: LaunchTarget,
     score: i32,
+    part: ListPart,
+    /// A file's, when known; see `FileHit`.
+    pub modified: Option<u64>,
+    pub size: Option<u64>,
+}
+
+/// The parts of the list under the pins, from the top. Relevance ranks them together;
+/// the other sort orders apply inside each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ListPart {
+    /// Apps whose names hold what was typed, or start with its letters as initials.
+    Apps,
+    /// Files whose names hold what was typed.
+    Files,
+    /// Items with only its letters, in order, in their names, or its words in their folders'.
+    LooseMatches,
 }
 
 #[derive(Default)]
@@ -47,6 +66,7 @@ pub struct Sources<'a> {
 #[derive(Default)]
 pub struct Search {
     pub text: String,
+    pub sort: SortOrder,
     /// The text `results` are for; None until the next search.
     searched_for: Option<String>,
     pub results: Vec<ResultItem>,
@@ -73,8 +93,16 @@ impl Search {
         self.searched_for = None;
     }
 
-    pub fn reset(&mut self, text: String) {
+    pub fn sort_by(&mut self, order: SortOrder) {
+        if self.sort != order {
+            self.sort = order;
+            self.search_again();
+        }
+    }
+
+    pub fn reset(&mut self, text: String, sort: SortOrder) {
         self.text = text;
+        self.sort = sort;
         self.selected = 0;
         self.search_again();
     }
@@ -91,7 +119,7 @@ impl Search {
         self.selected = 0;
         let query = self.text.trim();
         if query.chars().count() >= MIN_FILE_QUERY_CHARS {
-            self.file_search_id = file_search.search(query, settings);
+            self.file_search_id = file_search.search(query, self.sort, settings);
             self.file_status = FileSearchStatus::Searching;
         } else {
             self.file_search_id = 0;
@@ -130,25 +158,25 @@ impl Search {
     }
 
     fn rank(&mut self, sources: &Sources) {
-        self.results = results_for(&Query::new(&self.text), &self.file_hits, sources);
+        self.results = results_for(&Query::new(&self.text), &self.file_hits, sources, self.sort);
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
     }
 }
 
-fn results_for(query: &Query, file_hits: &[FileHit], sources: &Sources) -> Vec<ResultItem> {
+fn results_for(query: &Query, file_hits: &[FileHit], sources: &Sources, sort: SortOrder) -> Vec<ResultItem> {
     if query.is_empty() {
         return Vec::new();
     }
-    let mut results = ranked(query, file_hits, sources);
+    let mut results = matching(query, file_hits, sources);
+    sort_results(&mut results, sort);
     let pins_first = pins_matching(query, &results, sources);
     results.retain(|r| !pins_first.iter().any(|pin| pin.target == r.target));
     results.splice(0..0, pins_first);
     results
 }
 
-/// Apps and files matching `query`, best first; past the first few files of one name,
-/// its copies come last.
-fn ranked(query: &Query, file_hits: &[FileHit], sources: &Sources) -> Vec<ResultItem> {
+/// Apps and files matching `query`, with their scores, in no particular order.
+fn matching(query: &Query, file_hits: &[FileHit], sources: &Sources) -> Vec<ResultItem> {
     let history_bonus = |target: &LaunchTarget| ranking::history_bonus(sources.history.get(target));
     let mut results: Vec<ResultItem> = sources
         .apps
@@ -161,6 +189,9 @@ fn ranked(query: &Query, file_hits: &[FileHit], sources: &Sources) -> Vec<Result
                 kind: ResultKind::App,
                 score: score + history_bonus(&app.target),
                 target: app.target.clone(),
+                part: if ranking::matches_closely(&app.name, query) { ListPart::Apps } else { ListPart::LooseMatches },
+                modified: None,
+                size: None,
             })
         })
         .collect();
@@ -177,11 +208,13 @@ fn ranked(query: &Query, file_hits: &[FileHit], sources: &Sources) -> Vec<Result
         if app_paths.contains(&hit.full_path.to_lowercase()) || steam_entries.contains(&hit.name.to_lowercase()) {
             continue;
         }
-        let score = if query.text.contains('\\') {
-            ranking::typed_path_score(&hit.full_path, query)
+        let (score, name_holds_query) = if query.text.contains('\\') {
+            let score = ranking::typed_path_score(&hit.full_path, query);
+            (score, score != Some(ranking::PATH_MATCH_SCORE))
         } else {
-            ranking::file_name_score(&hit.name, query)
-                .or_else(|| ranking::contains_every_word(&hit.full_path, query).then_some(ranking::PATH_MATCH_SCORE))
+            let score = ranking::file_name_score(&hit.name, query)
+                .or_else(|| ranking::contains_every_word(&hit.full_path, query).then_some(ranking::PATH_MATCH_SCORE));
+            (score, uses_search_syntax || ranking::contains_every_word(&hit.name, query))
         };
         let Some(score) = score.or(uses_search_syntax.then_some(SEARCH_SYNTAX_SCORE)) else { continue };
         let kind = if hit.is_folder { ResultKind::Folder } else { ResultKind::File };
@@ -192,20 +225,38 @@ fn ranked(query: &Query, file_hits: &[FileHit], sources: &Sources) -> Vec<Result
             kind,
             score: score + ranking::kind_adjustment(kind) + ranking::everything_opened_bonus(hit.opened_count) + history_bonus(&target),
             target,
+            part: if name_holds_query { ListPart::Files } else { ListPart::LooseMatches },
+            modified: hit.modified,
+            size: hit.size,
         });
     }
+    results
+}
+
+/// Items without a date or size come after those with one, best match first.
+fn sort_results(results: &mut Vec<ResultItem>, order: SortOrder) {
     results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.len().cmp(&b.title.len())));
+    match order {
+        SortOrder::Relevance => move_later_copies_last(results),
+        SortOrder::Name => results.sort_by_cached_key(|r| (r.part, windows_text::name_sort_key(&r.title))),
+        SortOrder::DateModified => results.sort_by_key(|r| (r.part, Reverse(r.modified))),
+        SortOrder::Size => results.sort_by_key(|r| (r.part, Reverse(r.size))),
+    }
+}
+
+/// Moves a file's copies, past the first few files of one name, to the end.
+fn move_later_copies_last(results: &mut Vec<ResultItem>) {
     let mut copies_seen: HashMap<String, usize> = HashMap::new();
-    let (mut in_place, later_copies): (Vec<ResultItem>, Vec<ResultItem>) = results.into_iter().partition(|r| {
+    let is_later_copy = |r: &mut ResultItem| {
         if r.kind == ResultKind::App {
-            return true;
+            return false;
         }
         let seen = copies_seen.entry(r.title.to_lowercase()).or_default();
         *seen += 1;
-        *seen <= MAX_FILES_WITH_SAME_NAME
-    });
-    in_place.extend(later_copies);
-    in_place
+        *seen > MAX_FILES_WITH_SAME_NAME
+    };
+    let later_copies: Vec<ResultItem> = results.extract_if(.., is_later_copy).collect();
+    results.extend(later_copies);
 }
 
 /// Pins whose name contains every word of the query: the best name match first, then in
@@ -231,7 +282,16 @@ fn pin_as_result(pin: &PinnedItem, found: &[ResultItem], apps: &[InstalledApp]) 
         LaunchTarget::Path { .. } => ResultKind::File,
         LaunchTarget::App { .. } | LaunchTarget::SteamGame { .. } => ResultKind::App,
     };
-    ResultItem { title: pin.name.clone(), subtitle: location(&pin.target, apps), kind, target: pin.target.clone(), score: 0 }
+    ResultItem {
+        title: pin.name.clone(),
+        subtitle: location(&pin.target, apps),
+        kind,
+        target: pin.target.clone(),
+        score: 0,
+        part: ListPart::Files,
+        modified: None,
+        size: None,
+    }
 }
 
 /// A file's folder, or an app's location.
@@ -255,7 +315,7 @@ mod tests {
     fn found(names: &[&str], more_to_come: bool) -> SearchOutcome {
         let hits = names
             .iter()
-            .map(|name| FileHit { name: name.to_string(), full_path: format!("C:\\files\\{name}"), is_folder: false, opened_count: 0 })
+            .map(|name| FileHit { name: name.to_string(), full_path: format!("C:\\files\\{name}"), ..Default::default() })
             .collect();
         SearchOutcome::Hits { id: 1, hits, source: FileSource::Everything, more_to_come, everything_problem: None }
     }
@@ -274,5 +334,61 @@ mod tests {
         search.take_files(found(&["notes.txt", "my note.txt"], false), &sources);
         assert!(!search.waiting_for_files());
         assert_eq!(titles(&search), ["notes.txt", "my note.txt"]);
+    }
+
+    #[test]
+    fn a_sort_order_applies_under_pins_and_apps() {
+        let app = |name: &str| InstalledApp {
+            name: name.into(),
+            target: LaunchTarget::App { parsing_name: name.into() },
+            location: None,
+        };
+        let file = |name: &str, folder: &str, modified: Option<u64>, size: Option<u64>| FileHit {
+            name: name.into(),
+            full_path: format!("C:\\{folder}\\{name}"),
+            modified,
+            size,
+            ..Default::default()
+        };
+        // The last two match loosely: letters spread over a name, and a folder's name.
+        let apps = [app("Sticky Notes"), app("Note Taker"), app("Nostalgia Theme")];
+        let files = [
+            file("note 10.txt", "a", Some(10), Some(30)),
+            file("Note 9.txt", "a", Some(30), Some(10)),
+            file("a note", "b", Some(20), None),
+            file("new.txt", "notes", Some(99), Some(99)),
+        ];
+        let pinned = [PinnedItem { name: "old note".into(), target: LaunchTarget::Path { path: "C:\\old note.txt".into() } }];
+        let history = LaunchHistory::default();
+        let sources = Sources { apps: &apps, history: &history, pins: &pinned };
+        let sorted = |order| -> Vec<String> {
+            results_for(&Query::new("note"), &files, &sources, order).into_iter().map(|r| r.title).collect()
+        };
+        assert_eq!(
+            sorted(SortOrder::Name),
+            ["old note", "Note Taker", "Sticky Notes", "a note", "Note 9.txt", "note 10.txt", "new.txt", "Nostalgia Theme"]
+        );
+        assert_eq!(
+            sorted(SortOrder::DateModified),
+            ["old note", "Note Taker", "Sticky Notes", "Note 9.txt", "a note", "note 10.txt", "new.txt", "Nostalgia Theme"]
+        );
+        assert_eq!(
+            sorted(SortOrder::Size),
+            ["old note", "Note Taker", "Sticky Notes", "note 10.txt", "Note 9.txt", "a note", "new.txt", "Nostalgia Theme"]
+        );
+        assert_eq!(sorted(SortOrder::Relevance)[..3], ["old note", "Note Taker", "Sticky Notes"]);
+    }
+
+    #[test]
+    fn only_relevance_moves_later_copies_to_the_end() {
+        let history = LaunchHistory::default();
+        let sources = Sources { apps: &[], history: &history, pins: &[] };
+        let copies: Vec<FileHit> = (1..=4)
+            .map(|n| FileHit { name: "note.txt".into(), full_path: format!("C:\\{n}\\note.txt"), size: Some(100 - n), ..Default::default() })
+            .chain([FileHit { name: "my old note.txt".into(), full_path: "C:\\my old note.txt".into(), size: Some(1), ..Default::default() }])
+            .collect();
+        let place_of_other = |order| results_for(&Query::new("note"), &copies, &sources, order).iter().position(|r| r.title == "my old note.txt");
+        assert_eq!(place_of_other(SortOrder::Relevance), Some(MAX_FILES_WITH_SAME_NAME));
+        assert_eq!(place_of_other(SortOrder::Size), Some(4));
     }
 }

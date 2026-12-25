@@ -35,7 +35,7 @@ pub fn name_match_score(name: &str, query: &Query) -> Option<i32> {
         return None;
     }
     let (name_lower, starts) = lowercase_with_word_starts(name);
-    let initials: String = starts.iter().filter_map(|&i| name_lower[i..].chars().next()).collect();
+    let initials = initials(&name_lower, &starts);
 
     let mut total = 0;
     for word in &query.words {
@@ -53,6 +53,14 @@ pub fn name_match_score(name: &str, query: &Query) -> Option<i32> {
 pub fn contains_every_word(name: &str, query: &Query) -> bool {
     let name = name.to_lowercase();
     !query.is_empty() && query.words.iter().all(|word| name.contains(word.as_str()))
+}
+
+/// Whether every word of the query is somewhere in the name or starts its initials, rather
+/// than only having its letters in the name in order.
+pub fn matches_closely(name: &str, query: &Query) -> bool {
+    let (name, starts) = lowercase_with_word_starts(name);
+    let initials = initials(&name, &starts);
+    !query.is_empty() && query.words.iter().all(|word| name.contains(word.as_str()) || starts_initials(word, &initials))
 }
 
 /// The name in lowercase, and the byte offsets in that lowercase string where a word
@@ -78,6 +86,15 @@ fn lowercase_with_word_starts(name: &str) -> (String, Vec<usize>) {
     (lower, starts)
 }
 
+/// The first character of each word of a lowercase name.
+fn initials(name: &str, starts: &[usize]) -> String {
+    starts.iter().filter_map(|&i| name[i..].chars().next()).collect()
+}
+
+fn starts_initials(word: &str, initials: &str) -> bool {
+    word.len() >= 2 && initials.starts_with(word)
+}
+
 fn word_score(name: &str, word: &str, starts: &[usize], initials: &str) -> Option<i32> {
     let length_gap = (name.len() as i32 - word.len() as i32).clamp(0, 100);
     if name == word {
@@ -89,7 +106,7 @@ fn word_score(name: &str, word: &str, starts: &[usize], initials: &str) -> Optio
     if let Some(word_index) = starts.iter().position(|&i| name[i..].starts_with(word)) {
         return Some(700 - (word_index as i32 * 10).min(100) - length_gap / 4);
     }
-    if word.len() >= 2 && initials.starts_with(word) {
+    if starts_initials(word, initials) {
         return Some(650);
     }
     if let Some(pos) = name.find(word) {
@@ -238,6 +255,14 @@ mod tests {
     fn letters_in_order_match_but_rank_low() {
         let s = name_match_score("Firefox", &q("ffx")).expect("in-order letters match");
         assert!(s < score("Firefox", "fire"));
+    }
+
+    #[test]
+    fn spread_letters_are_not_a_close_match() {
+        assert!(matches_closely("Visual Studio Code", &q("vsc")));
+        assert!(matches_closely("Visual Studio Code", &q("code vis")));
+        assert!(!matches_closely("Firefox", &q("ffx")));
+        assert!(!matches_closely("Firefox", &q("")));
     }
 
     #[test]

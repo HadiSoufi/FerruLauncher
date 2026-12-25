@@ -27,6 +27,8 @@ pub mod glyph {
     pub const COLOUR: &str = "\u{E790}";
     pub const CHAT: &str = "\u{E8F2}";
     pub const SEND: &str = "\u{E724}";
+    pub const SORT: &str = "\u{E8CB}";
+    pub const CHECK: &str = "\u{E73E}";
 }
 
 const ICON_FAMILY: &str = "icons";

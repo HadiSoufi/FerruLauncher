@@ -12,8 +12,9 @@ use super::{
 use super::ask_key::AskKey;
 use crate::{
     answers::AnswerEnd,
-    config::{AnswerPosition, LaunchTarget},
+    config::{AnswerPosition, LaunchTarget, SortOrder},
     ranking::ResultKind,
+    windows_text,
 };
 use egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Galley, Id, Key, Layout, Modifiers, Pos2, Rect,
@@ -42,6 +43,9 @@ pub const ANSWER_SPACE: f32 = ANSWER_MAX_HEIGHT + GAP;
 const ANSWER_LABEL_HEIGHT: f32 = 18.0;
 /// How long the card says "Copied" after it is clicked.
 const COPIED_NOTICE: Duration = Duration::from_millis(1500);
+const SORT_MENU_WIDTH: f32 = 150.0;
+/// Room below the capsule for the sort menu, however few results there are.
+const SORT_MENU_ROOM: f32 = 150.0;
 
 /// At least the height of the search view with `rows_shown` results, in points
 /// (each row with its spacing, plus the status line under the list, are rounded up).
@@ -70,6 +74,7 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
         motion::hidden(&ctx, panel_id);
         return stack.height();
     }
+    let room_for_menu = if query_empty { 0.0 } else { CAPSULE_HEIGHT + SORT_MENU_ROOM };
 
     // The background goes in a slot beneath the contents, at the height they had last
     // frame, easing to a new one; the contents are clipped to it.
@@ -110,7 +115,8 @@ pub fn draw(app: &mut LauncherApp, ui: &mut Ui, actions: &mut Vec<Action>) -> Vi
     if position == Some(AnswerPosition::BelowResults) {
         answer_card(app, ui, &mut stack, actions);
     }
-    stack.height()
+    let height = stack.height();
+    ViewHeight { settled: height.settled.max(room_for_menu), ..height }
 }
 
 /// The shapes down the view so far: where their bottom is now, where it will be a frame
@@ -154,6 +160,7 @@ struct Keys {
     admin: bool,
     pin: bool,
     settings: bool,
+    next_sort: bool,
     escape: bool,
     ask: bool,
 }
@@ -178,6 +185,7 @@ impl Keys {
                 open: take(Modifiers::NONE, Key::Enter),
                 pin: take(Modifiers::CTRL, Key::P),
                 settings: take(Modifiers::CTRL, Key::Comma),
+                next_sort: !query_empty && take(Modifiers::CTRL, Key::S),
                 escape: take(Modifiers::NONE, Key::Escape),
                 ask,
             }
@@ -221,8 +229,14 @@ fn handle_keys(app: &mut LauncherApp, ctx: &egui::Context, actions: &mut Vec<Act
     if keys.settings {
         actions.push(Action::OpenSettings);
     }
+    if keys.next_sort {
+        app.search.sort_by(app.search.sort.next());
+        ctx.request_repaint();
+    }
     if keys.escape {
-        if query_empty {
+        if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
+        } else if query_empty {
             actions.push(Action::Hide);
         } else {
             app.search.text.clear();
@@ -308,7 +322,8 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
         actions.push(Action::OpenSettings);
     }
 
-    let text_rect = Rect::from_min_max(pos2(rect.left() + 46.0, rect.top()), pos2(gear_rect.left() - 6.0, rect.bottom()));
+    let text_right = if app.search.is_empty() { gear_rect.left() } else { sort_button(app, ui, gear_rect.left_center()) };
+    let text_rect = Rect::from_min_max(pos2(rect.left() + 46.0, rect.top()), pos2(text_right - 6.0, rect.bottom()));
     // Locked so Tab, which `handle_keys` takes, does not move focus away.
     let edit = widgets::bare_field(&mut app.search.text, query_id, p, 19.0, "Search apps and files", text_rect.width()).lock_focus(true);
     let response = ui.put(text_rect, edit);
@@ -316,6 +331,52 @@ fn capsule(app: &mut LauncherApp, ui: &mut Ui, rect: Rect, actions: &mut Vec<Act
         response.request_focus();
         app.focus_query_next_frame = false;
     }
+}
+
+/// The sort order, ending at `right_center`; clicking it opens a menu of them all. Returns
+/// its left edge.
+fn sort_button(app: &mut LauncherApp, ui: &mut Ui, right_center: Pos2) -> f32 {
+    const HEIGHT: f32 = 30.0;
+    const PADDING: f32 = 11.0;
+    const GLYPH_WIDTH: f32 = 20.0;
+    let p = app.palette;
+    let sort = app.search.sort;
+    let ctx = ui.ctx().clone();
+    let label = ui.painter().layout_no_wrap(sort.label().to_owned(), theme::text(13.0), p.text);
+    let id = Id::unique("sort button");
+    let width = motion::ease(&ctx, id.with("width"), 2.0 * PADDING + GLYPH_WIDTH + label.size().x, motion::QUICK);
+    let rect = Rect::from_min_max(right_center - vec2(width, HEIGHT / 2.0), right_center + vec2(0.0, HEIGHT / 2.0));
+    let button = ui.interact(rect, id, Sense::click());
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Sort by: {}", sort.label())));
+    let menu_open = egui::Popup::is_id_open(&ctx, egui::Popup::default_response_id(&button));
+    let button = if menu_open { button } else { button.on_hover_text("Sort by (Ctrl+S)") };
+    if button.clicked() {
+        app.focus_query_next_frame = true;
+    }
+    let lit = motion::switch(&ctx, id.with("lit"), button.hovered() || menu_open, motion::QUICK);
+    let colour = p.text_muted.lerp_to_gamma(p.text, lit);
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, CornerRadius::same((HEIGHT / 2.0) as u8), p.surface_hover.gamma_multiply(lit));
+    let glyph_center = pos2(rect.left() + PADDING + 6.0, rect.center().y);
+    painter.text(glyph_center, Align2::CENTER_CENTER, glyph::SORT, theme::icon(13.0), colour);
+    let label_center = pos2(rect.left() + PADDING + GLYPH_WIDTH + label.size().x / 2.0, rect.center().y);
+    widgets::centered_text(&painter, label_center, sort.label(), &theme::text(13.0), colour);
+
+    egui::Popup::menu(&button).align(egui::RectAlign::BOTTOM_END).gap(6.0).show(|ui| {
+        for order in SortOrder::ALL {
+            if sort_choice(ui, order.label(), order == sort) {
+                app.search.sort_by(order);
+                app.focus_query_next_frame = true;
+            }
+        }
+    });
+    rect.left()
+}
+
+/// A sort order in the menu, with a tick on the current one.
+fn sort_choice(ui: &mut Ui, label: &str, current: bool) -> bool {
+    let tick = if current { ui.visuals().text_color() } else { Color32::TRANSPARENT };
+    choice(ui, glyph::CHECK, tick, label, SORT_MENU_WIDTH)
 }
 
 /// The item's icon, `points` wide around `center`, drawn `scale` times its size.
@@ -338,11 +399,14 @@ fn draw_icon(app: &LauncherApp, painter: &egui::Painter, target: &LaunchTarget, 
 }
 
 fn menu_entry(ui: &mut Ui, icon: &str, label: &str) -> bool {
+    choice(ui, icon, ui.visuals().text_color(), label, 200.0)
+}
+
+fn choice(ui: &mut Ui, icon: &str, icon_color: Color32, label: &str, min_width: f32) -> bool {
     let mut job = LayoutJob::default();
-    let color = ui.visuals().text_color();
-    job.append(icon, 0.0, egui::TextFormat::simple(theme::icon(13.0), color));
-    job.append(label, 10.0, egui::TextFormat::simple(theme::text(14.0), color));
-    let entry = egui::Button::new(job).frame(true).frame_when_inactive(false).min_size(vec2(200.0, 26.0));
+    job.append(icon, 0.0, egui::TextFormat::simple(theme::icon(13.0), icon_color));
+    job.append(label, 10.0, egui::TextFormat::simple(theme::text(14.0), ui.visuals().text_color()));
+    let entry = egui::Button::new(job).frame(true).frame_when_inactive(false).min_size(vec2(min_width, 26.0));
     ui.add(entry).clicked()
 }
 
@@ -402,7 +466,7 @@ impl RowAction {
 pub struct ResultList<'a> {
     /// Its highlight and scroll position are kept under this.
     pub id: Id,
-    /// New text starts the list at the top.
+    /// New text, or another sort order, starts the list at the top.
     pub search: &'a Search,
     /// The highlighted row, if any. When it changes, the list scrolls to it.
     pub selected: Option<usize>,
@@ -425,7 +489,7 @@ pub fn result_list(app: &LauncherApp, ui: &mut Ui, list: ResultList, actions: &m
     ui.spacing_mut().scroll =
         egui::style::ScrollStyle { dormant_handle_opacity: 0.4, bar_outer_margin: 6.0, ..egui::style::ScrollStyle::floating() };
     egui::ScrollArea::vertical()
-        .id_salt((list.id, &list.search.text))
+        .id_salt((list.id, &list.search.text, list.search.sort.label()))
         .max_height(list.rows_shown.max(1) as f32 * pitch - spacing)
         .auto_shrink([false, true])
         .show_rows(ui, ROW_HEIGHT, items.len(), |ui, in_view| {
@@ -442,7 +506,7 @@ pub fn result_list(app: &LauncherApp, ui: &mut Ui, list: ResultList, actions: &m
                 let pinned = app.config.is_pinned(&item.target);
                 let mut painter = ui.painter().clone();
                 painter.multiply_opacity(motion::ease_from(&ctx, list.id.with(("row", &item.target)), 0.0, 1.0, motion::QUICK));
-                result_row(app, ui, &painter, rect, item, pinned);
+                result_row(app, ui, &painter, rect, item, pinned, list.search.sort);
                 let response = match list.on_click {
                     RowAction::TogglePin => response.on_hover_text(if pinned { "Click to unpin" } else { "Click to pin" }),
                     RowAction::Launch => response,
@@ -470,8 +534,19 @@ pub fn result_list(app: &LauncherApp, ui: &mut Ui, list: ResultList, actions: &m
     pointed_at
 }
 
-/// One result: its icon, name, and path under the name, with what it is on the right.
-fn result_row(app: &LauncherApp, ui: &Ui, painter: &egui::Painter, rect: Rect, item: &ResultItem, pinned: bool) {
+/// The date or size a list sorted by it shows at the right of the item's row.
+pub fn sorted_detail(item: &ResultItem, sort: SortOrder) -> Option<String> {
+    match sort {
+        SortOrder::Relevance | SortOrder::Name => None,
+        SortOrder::DateModified => windows_text::time_or_date(item.modified?),
+        SortOrder::Size => Some(windows_text::file_size(item.size?)),
+    }
+}
+
+/// One result: its icon, name, and path under the name. On the right, the date or size the
+/// list is sorted by, or else what the item is; always the latter for pins, which are on top
+/// whatever the order.
+fn result_row(app: &LauncherApp, ui: &Ui, painter: &egui::Painter, rect: Rect, item: &ResultItem, pinned: bool, sort: SortOrder) {
     let p = app.palette;
     let icon_center = pos2(rect.left() + 30.0, rect.center().y);
     draw_icon(app, painter, &item.target, item.kind, icon_center, ROW_ICON, 1.0);
@@ -488,7 +563,8 @@ fn result_row(app: &LauncherApp, ui: &Ui, painter: &egui::Painter, rect: Rect, i
         ResultKind::Folder if pinned => "Pinned folder",
         ResultKind::Folder => "Folder",
     };
-    let badge_galley = ui.painter().layout_no_wrap(badge.to_owned(), theme::text(12.0), p.text_faint);
+    let detail = if pinned { None } else { sorted_detail(item, sort) };
+    let badge_galley = ui.painter().layout_no_wrap(detail.unwrap_or_else(|| badge.to_owned()), theme::text(12.0), p.text_faint);
     let badge_pos = pos2(rect.right() - 14.0 - badge_galley.size().x, rect.center().y - badge_galley.size().y / 2.0);
     painter.galley(badge_pos, badge_galley, p.text_faint);
 

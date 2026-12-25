@@ -24,6 +24,7 @@ mod test_control;
 mod ui;
 mod window;
 mod windows_search;
+mod windows_text;
 
 use windows::{
     Win32::{

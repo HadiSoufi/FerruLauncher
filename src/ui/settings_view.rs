@@ -11,7 +11,7 @@ use super::{
 use super::ask_key::AskKey;
 use crate::{
     answers::Provider,
-    config::{AnswerPosition, Backdrop, LaunchTarget},
+    config::{AnswerPosition, Backdrop, LaunchTarget, SortOrder},
     hotkey,
     shortcut::{Modifier, Shortcut},
 };
@@ -309,6 +309,10 @@ fn search_page(app: &mut LauncherApp, ui: &mut Ui) {
             let mut rows_shown = search.rows_shown as f32;
             slider(ui, p, &mut rows_shown, 3.0..=20.0, 1.0, |value| format!("{value:.0}"));
             search.rows_shown = rows_shown as usize;
+        });
+        rows.block("Default sort order", |ui| {
+            let options = SortOrder::ALL.map(|order| (order, order.label()));
+            segmented(ui, p, &mut search.sort_by, &options, Some(ui.available_width()));
         });
     });
     section(ui, p, "Integrations", |ui| {
